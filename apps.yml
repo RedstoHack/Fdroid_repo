@@ -16,7 +16,9 @@
 #                        (по умолчанию любой .apk)
 #    asset_exclude       регулярное выражение для исключения файлов
 #                        (по умолчанию "(?i)(debug|unsigned)")
-#    prefer              порядок предпочтения, если подошло несколько APK
+#    multi_apk           true — брать APK всех архитектур, false — только один
+#                        (иначе берётся из repo.yml)
+#    prefer              какой APK взять при multi_apk: false
 #                        (по умолчанию [universal, arm64-v8a])
 #    keep_versions       сколько версий хранить (иначе берётся из repo.yml)
 #    include_prereleases брать ли пре-релизы (иначе берётся из repo.yml)
@@ -117,9 +119,8 @@ apps:
   - id: v2rayng
     github: 2dust/v2rayNG
     enabled: true
-    # Берём универсальную сборку, работающую на всех архитектурах.
+    # Берутся все архитектуры: arm64-v8a, armeabi-v7a, x86, x86_64, universal.
     # F-Droid-вариант исключён: у него другой packageName.
-    asset_pattern: '_universal\.apk$'
     asset_exclude: '(?i)(fdroid|debug|unsigned)'
     name: v2rayNG
     summary:

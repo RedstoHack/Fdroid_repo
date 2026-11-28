@@ -19,6 +19,12 @@ icon: saricon.png
 # Учтите лимит GitHub Pages: сайт до 1 ГБ, один файл до 100 МБ.
 keep_versions: 2
 
+# Публиковать APK под все архитектуры (arm64-v8a, armeabi-v7a, x86, x86_64,
+# universal). F-Droid сам выберет подходящую для устройства сборку.
+# false — брать только одну сборку (см. поле prefer в apps.yml).
+# Можно переопределить для отдельного приложения в apps.yml (multi_apk).
+multi_apk: true
+
 # Брать ли пре-релизы (beta, rc). Можно переопределить в apps.yml.
 include_prereleases: false
 
