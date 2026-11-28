@@ -1,0 +1,4 @@
+fdroidserver>=2.3
+requests>=2.31
+PyYAML>=6.0
+qrcode>=7.4

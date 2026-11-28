@@ -1,0 +1,153 @@
+# ─────────────────────────────────────────────────────────────
+#  Список приложений репозитория
+#
+#  Чтобы добавить приложение — скопируйте любой блок «- id: ...»
+#  и поменяйте поля. Обязательны только id и github.
+#
+#  Все поля:
+#    id                  уникальное имя (латиница), нужно для логов и папки images/<id>/
+#    github              владелец/репозиторий на GitHub, откуда брать релизы
+#    enabled             false — временно убрать приложение из репозитория
+#    package             ожидаемый packageName APK. Если в релизе окажется другой —
+#                        приложение не попадёт в репозиторий (защита от подмены)
+#    signing_key_sha256  SHA-256 сертификата подписи разработчика. APK с другой
+#                        подписью F-Droid отклонит (защита от подмены)
+#    asset_pattern       регулярное выражение для выбора APK из файлов релиза
+#                        (по умолчанию любой .apk)
+#    asset_exclude       регулярное выражение для исключения файлов
+#                        (по умолчанию "(?i)(debug|unsigned)")
+#    prefer              порядок предпочтения, если подошло несколько APK
+#                        (по умолчанию [universal, arm64-v8a])
+#    keep_versions       сколько версий хранить (иначе берётся из repo.yml)
+#    include_prereleases брать ли пре-релизы (иначе берётся из repo.yml)
+#
+#  Тексты (строка — один язык для всех; словарь — по локалям):
+#    name                название приложения (по умолчанию берётся из APK)
+#    summary             краткое описание, до 80 символов
+#    description         полное описание
+#
+#  Прочие метаданные:
+#    categories          список категорий: Security, Connectivity, Internet,
+#                        System, Development, Multimedia, Writing и др.
+#    license             SPDX-идентификатор лицензии (GPL-3.0-only, MIT, ...)
+#    author, author_email, website, source_code, issue_tracker,
+#    changelog, translation, donate
+#                        source_code / issue_tracker / changelog по умолчанию
+#                        ведут на GitHub-репозиторий приложения
+#    anti_features       список анти-фич F-Droid (Ads, Tracking, NonFreeNet, ...)
+#
+#  Скриншоты, иконку и баннер можно положить в папку
+#    images/<id>/<локаль>/phoneScreenshots/1.png, 2.png ...
+#    images/<id>/<локаль>/icon.png
+#    images/<id>/<локаль>/featureGraphic.png
+#
+#  Для локалей используйте ru и en-US. en-US — запасная локаль:
+#  её показывают, если перевода на язык устройства нет.
+# ─────────────────────────────────────────────────────────────
+
+apps:
+
+  - id: neuron-encrypt
+    github: RedstoHack/Neuron-Encrypt
+    enabled: true
+    name: Neuron Encrypt
+    summary:
+      ru: Локальное шифрование файлов без аккаунтов и интернета
+      en-US: Local file encryption. No accounts. No internet.
+    description:
+      ru: |
+        Neuron Encrypt шифрует любые файлы прямо на устройстве. Нет аккаунтов,
+        нет облака, нет доступа в интернет.
+
+        • AES-256-GCM-SIV — устойчивое к повтору nonce шифрование с аутентификацией
+        • Argon2id для получения ключа из пароля
+        • Ядро на Rust без unsafe-кода
+        • Пакетная обработка нескольких файлов одним паролем
+        • Безопасное удаление оригинала после шифрования
+        • Без разрешений на сеть и хранилище (используется Storage Access Framework)
+
+        Пароль никогда не покидает устройство. Восстановить его невозможно.
+      en-US: |
+        Neuron Encrypt encrypts any file locally on your device. No accounts,
+        no cloud, no internet access.
+
+        • AES-256-GCM-SIV authenticated encryption
+        • Argon2id key derivation
+        • Safe Rust crypto core
+        • Batch processing with one passphrase
+        • Optional secure wipe of the original file
+        • No network or storage permissions (uses Storage Access Framework)
+    categories: [Security]
+    license: GPL-3.0-only
+
+  - id: byebyedpi
+    github: romanvht/ByeByeDPI
+    enabled: true
+    signing_key_sha256: "77:45:10:75:AC:EA:40:64:06:47:5D:74:D4:59:88:3A:49:A6:40:51:FA:F3:2E:42:F7:18:F3:F9:77:7A:8D:FB"
+    name: ByeByeDPI
+    summary:
+      ru: Локальный обход DPI-блокировок на базе ByeDPI
+      en-US: Local DPI bypass powered by ByeDPI
+    description:
+      ru: |
+        ByeByeDPI локально запускает ByeDPI и направляет через него весь трафик
+        устройства для обхода блокировок на основе DPI.
+
+        Приложение не является VPN-сервисом: VPN-режим Android используется только
+        для перенаправления трафика, данные никуда не отправляются, IP-адрес
+        не скрывается и трафик не шифруется.
+
+        • Автозапуск при включении устройства
+        • Сохранение наборов параметров (стратегий)
+        • Раздельное туннелирование приложений
+        • Режимы VPN и Proxy
+        • Импорт и экспорт настроек
+        • Поддержка Android TV
+      en-US: |
+        ByeByeDPI runs ByeDPI locally and routes all device traffic through it
+        to bypass DPI-based censorship.
+
+        It is not a VPN service: Android VPN mode is only used to redirect traffic.
+        Nothing is sent to a remote server, traffic is not encrypted and your IP
+        is not hidden.
+    categories: [Connectivity, Security]
+    license: GPL-3.0-only
+    website: https://byebyedpi.xyz
+
+  - id: v2rayng
+    github: 2dust/v2rayNG
+    enabled: true
+    # Берём универсальную сборку, работающую на всех архитектурах.
+    # F-Droid-вариант исключён: у него другой packageName.
+    asset_pattern: '_universal\.apk$'
+    asset_exclude: '(?i)(fdroid|debug|unsigned)'
+    name: v2rayNG
+    summary:
+      ru: Клиент Xray / V2Ray для Android
+      en-US: Xray / V2Ray client for Android
+    description:
+      ru: |
+        v2rayNG — клиент для Android на базе Xray-core. Поддерживает протоколы
+        VLESS, VMess, Trojan, Shadowsocks, Hysteria2 и другие, подписки,
+        маршрутизацию и раздельное туннелирование.
+
+        Приложение не собирает персональные данные: все настройки хранятся
+        только на устройстве.
+      en-US: |
+        v2rayNG is an Android client based on Xray-core. Supports VLESS, VMess,
+        Trojan, Shadowsocks, Hysteria2 and more, with subscriptions, routing rules
+        and per-app proxy.
+    categories: [Connectivity, Internet]
+    license: GPL-3.0-only
+
+  - id: age
+    github: FiloSottile/age
+    # Выключено: age — консольная утилита для Windows/macOS/Linux,
+    # Android-APK в её релизах нет, F-Droid её установить не сможет.
+    enabled: false
+    name: age
+    summary:
+      ru: Простое и современное шифрование файлов
+      en-US: Simple, modern and secure file encryption
+    categories: [Security]
+    license: BSD-3-Clause
