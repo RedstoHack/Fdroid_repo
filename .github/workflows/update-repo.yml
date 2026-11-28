@@ -1,0 +1,120 @@
+name: Обновление F-Droid репозитория
+
+on:
+  schedule:
+    - cron: "0 */5 * * *"
+  push:
+    branches: [main]
+    paths:
+      - "repo.yml"
+      - "apps.yml"
+      - "images/**"
+      - "saricon.png"
+      - "scripts/**"
+      - "requirements.txt"
+      - ".github/workflows/update-repo.yml"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Пересобрать, даже если обновлений нет"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: fdroid-repo
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      changed: ${{ steps.build.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Установить зависимости
+        run: pip install -r requirements.txt
+
+      - name: Кэш APK
+        uses: actions/cache@v4
+        with:
+          path: .apk-cache
+          key: apk-cache-${{ github.run_id }}
+          restore-keys: apk-cache-
+
+      - name: Определить адрес сайта
+        id: url
+        env:
+          CUSTOM_URL: ${{ vars.REPO_BASE_URL }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+        run: |
+          if [ -n "$CUSTOM_URL" ]; then
+            url="${CUSTOM_URL%/}"
+          else
+            owner="$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')"
+            repo_lc="$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
+            if [ "$repo_lc" = "$owner.github.io" ]; then
+              url="https://$owner.github.io"
+            else
+              url="https://$owner.github.io/$REPO"
+            fi
+          fi
+          echo "base=$url" >> "$GITHUB_OUTPUT"
+          echo "Адрес репозитория: $url/repo"
+
+      - name: Восстановить ключ подписи
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Не задан секрет KEYSTORE_BASE64"
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > keystore.p12
+          chmod 600 keystore.p12
+
+      - name: Собрать репозиторий
+        id: build
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          FORCE: ${{ github.event_name == 'push' || inputs.force == true }}
+        run: |
+          args="--base-url ${{ steps.url.outputs.base }}"
+          if [ "$FORCE" = "true" ]; then args="$args --force"; fi
+          python scripts/build_repo.py $args
+
+      - name: Удалить ключ
+        if: always()
+        run: rm -f keystore.p12 build/fdroid/config.yml
+
+      - name: Загрузить сайт
+        if: steps.build.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/site
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
