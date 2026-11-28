@@ -52,6 +52,7 @@ SETTINGS_DEFAULTS = {
     "include_prereleases": False,
     "release_notes": True,
     "release_notes_locale": "en-US",
+    "multi_apk": True,
 }
 
 DEFAULT_EXCLUDE = r"(?i)(debug|unsigned)"
@@ -186,7 +187,8 @@ def fetch_releases(session: requests.Session, repo: str) -> list[dict] | None:
     return r.json()
 
 
-def select_asset(release: dict, app: dict) -> dict | None:
+def select_assets(release: dict, app: dict, multi: bool) -> list[dict]:
+    """APK из релиза: все подходящие (multi) или один предпочтительный."""
     pattern = re.compile(app.get("asset_pattern") or r"\.apk$")
     exclude = app.get("asset_exclude", DEFAULT_EXCLUDE)
     exclude_re = re.compile(exclude) if exclude else None
@@ -199,18 +201,21 @@ def select_asset(release: dict, app: dict) -> dict | None:
         and not (exclude_re and exclude_re.search(a["name"]))
     ]
     if not candidates:
-        return None
+        return []
+    if multi:
+        return sorted(candidates, key=lambda a: a["name"])
     for word in prefer:
         for a in candidates:
             if str(word).lower() in a["name"].lower():
-                return a
-    return candidates[0]
+                return [a]
+    return [candidates[0]]
 
 
 def plan_app(session: requests.Session, app: dict, settings: dict) -> list[dict]:
     """Выбирает релизы и APK, которые должны быть в репозитории."""
     keep = max(1, int(app.get("keep_versions", settings["keep_versions"])))
     allow_pre = bool(app.get("include_prereleases", settings["include_prereleases"]))
+    multi = bool(app.get("multi_apk", settings["multi_apk"]))
 
     releases = fetch_releases(session, app["github"])
     if releases is None:
@@ -223,13 +228,14 @@ def plan_app(session: requests.Session, app: dict, settings: dict) -> list[dict]
             continue
         if rel.get("prerelease") and not allow_pre:
             continue
-        asset = select_asset(rel, app)
-        if asset is None:
+        assets = select_assets(rel, app, multi)
+        if not assets:
             continue
         picked.append({
             "tag": rel.get("tag_name", ""),
             "notes": rel.get("body") or "",
-            "asset": {k: asset[k] for k in ("id", "name", "size", "updated_at", "browser_download_url")},
+            "assets": [{k: a[k] for k in ("id", "name", "size", "updated_at", "browser_download_url")}
+                       for a in assets],
         })
         if len(picked) >= keep:
             break
@@ -523,7 +529,7 @@ def compute_signature(plan: dict[str, list[dict]]) -> str:
     """Отпечаток всего, от чего зависит результат: релизы + файлы конфигурации."""
     h = hashlib.sha256()
     compact = {
-        app_id: [(p["tag"], p["asset"]["id"], p["asset"]["updated_at"]) for p in picked]
+        app_id: [(p["tag"], [(a["id"], a["updated_at"]) for a in p["assets"]]) for p in picked]
         for app_id, picked in sorted(plan.items())
     }
     h.update(json.dumps(compact, sort_keys=True).encode())
@@ -572,7 +578,7 @@ def run(args: argparse.Namespace) -> int:
         if not picked:
             warn(f"[{app['id']}] в релизах {app['github']} нет подходящих APK, приложение пропущено")
             continue
-        log(f"[{app['id']}] " + ", ".join(f"{p['tag']} ({p['asset']['name']})" for p in picked))
+        log(f"[{app['id']}] " + "; ".join(f"{p['tag']}: " + ", ".join(a["name"] for a in p["assets"]) for p in picked))
         plan[app["id"]] = picked
 
     if not plan:
@@ -603,27 +609,30 @@ def run(args: argparse.Namespace) -> int:
         appid_seen: str | None = None
         releases_by_vc: dict[int, dict] = {}
         latest_version = ""
-        staged: list[tuple[Path, Path]] = []
+        staged: dict[str, Path] = {}
 
         for p in picked:
-            apk = download(session, p["asset"])
-            used_cache.add(apk)
-            appid, vc, vn = apk_info(apk)
-            if app.get("package") and appid != app["package"]:
-                warn(f"[{app['id']}] {p['asset']['name']}: packageName {appid}, "
-                     f"а ожидался {app['package']} — APK пропущен")
-                continue
-            if appid_seen and appid != appid_seen:
-                warn(f"[{app['id']}] {p['asset']['name']}: другой packageName ({appid}), пропущен")
-                continue
-            appid_seen = appid
-            if vc in releases_by_vc:
-                continue
-            releases_by_vc[vc] = p
-            staged.append((apk, FDROID_DIR / "repo" / f"{appid}_{vc}.apk"))
-            if not latest_version:
-                latest_version = vn
-            log(f"    {appid} {vn} (versionCode {vc})")
+            for asset in p["assets"]:
+                apk = download(session, asset)
+                used_cache.add(apk)
+                appid, vc, vn = apk_info(apk)
+                if app.get("package") and appid != app["package"]:
+                    warn(f"[{app['id']}] {asset['name']}: packageName {appid}, "
+                         f"а ожидался {app['package']} — APK пропущен")
+                    continue
+                if appid_seen and appid != appid_seen:
+                    warn(f"[{app['id']}] {asset['name']}: другой packageName ({appid}), пропущен")
+                    continue
+                appid_seen = appid
+                releases_by_vc.setdefault(vc, p)
+                safe = re.sub(r"[^A-Za-z0-9._-]", "_", asset["name"])
+                dst_name = f"{appid}_{vc}_{safe}"
+                if dst_name in staged:
+                    continue
+                staged[dst_name] = apk
+                if not latest_version:
+                    latest_version = vn
+                log(f"    {asset['name']} → {appid} {vn} (versionCode {vc})")
 
         if not appid_seen or not staged:
             continue
@@ -632,8 +641,8 @@ def run(args: argparse.Namespace) -> int:
             continue
         seen_appids.add(appid_seen)
 
-        for src, dst in staged:
-            shutil.copy2(src, dst)
+        for dst_name, src in staged.items():
+            shutil.copy2(src, FDROID_DIR / "repo" / dst_name)
         write_metadata(appid_seen, app, releases_by_vc, settings)
         apps_info.append({
             "appid": appid_seen,
