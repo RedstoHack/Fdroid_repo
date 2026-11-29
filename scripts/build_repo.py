@@ -496,13 +496,24 @@ def collect_auto(app: dict, meta: dict, settings: dict, session: requests.Sessio
     return auto
 
 
+IMAGE_MAGIC = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"RIFF", b"GIF8")
+
+
 def download_small(session: requests.Session, url: str, dest: Path) -> bool:
     try:
         r = session.get(url, timeout=60)
-        if not r.ok or len(r.content) > 5 * 1048576:
+        content = r.content if r.ok else b""
+        # Картинка лежит в Git LFS: raw отдаёт «указатель», настоящий файл — на media.githubusercontent.com
+        if content.startswith(b"version https://git-lfs") and "raw.githubusercontent.com/" in url:
+            r = session.get(url.replace("raw.githubusercontent.com/", "media.githubusercontent.com/media/", 1),
+                            timeout=60)
+            content = r.content if r.ok else b""
+        if not content or len(content) > 5 * 1048576:
             return False
+        if dest.suffix.lower() != ".txt" and not content.startswith(IMAGE_MAGIC):
+            return False  # не картинка (HTML-страница, указатель LFS и т.п.) — не сохраняем
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(r.content)
+        dest.write_bytes(content)
         return True
     except requests.RequestException:
         return False
@@ -1102,7 +1113,7 @@ def compute_signature(plan: dict[str, list[dict]]) -> str:
 def prepare_build_dir() -> None:
     FDROID_DIR.mkdir(parents=True, exist_ok=True)
     # tmp/ (кэш fdroid) оставляем, остальное собираем заново
-    for name in ("repo", "archive", "metadata", "config", "config.yml"):
+    for name in ("repo", "archive", "metadata", "config", "config.yml", "tmp"):
         p = FDROID_DIR / name
         if p.is_dir():
             shutil.rmtree(p)
@@ -1308,9 +1319,8 @@ def run(args: argparse.Namespace) -> int:
         files = flatten_index(full_dir / "repo", BUILD_DIR / "release")
         sign_index(full_dir)
         sync_release(session, settings, files, full_dir)
-        # кэш разбора APK пригодится второму запуску fdroid update
-        if (full_dir / "tmp").is_dir():
-            shutil.copytree(full_dir / "tmp", FDROID_DIR / "tmp", dirs_exist_ok=True)
+        # Кэш fdroid (tmp/) намеренно НЕ копируем: с ним второй запуск
+        # не создаёт иконки и падает с FileNotFoundError.
 
         # 3b. Основной репозиторий — ветка git, только APK до 100 МБ
         limit = GIT_FILE_LIMIT_MB * 1048576
