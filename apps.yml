@@ -3,6 +3,20 @@
 #
 #  Чтобы добавить приложение — скопируйте любой блок «- id: ...»
 #  и поменяйте поля. Обязательны только id и github.
+#  Всё, что не заполнено, скрипт попробует взять сам:
+#    • название — из APK или fastlane-метаданных репозитория приложения
+#    • краткое/полное описание, иконка, скриншоты — из fastlane/metadata/android
+#      репозитория приложения (если автор их туда положил)
+#    • краткое описание — из поля «About» репозитория на GitHub
+#    • иконка — из исходников (ic_launcher-playstore.png, mipmap-xxxhdpi/ic_launcher.png)
+#    • лицензия и сайт — из GitHub
+#  То, что указано в этом файле, всегда важнее автоматического.
+#
+#  ВАЖНО: APK берутся только из раздела Releases на GitHub.
+#  Если у приложения нет релизов с APK (только исходники или артефакты
+#  сборки в Actions), оно не появится. В логе сборки будет видно, что лежит
+#  в последних релизах. Как только автор опубликует релиз с APK —
+#  приложение появится само.
 #
 #  Все поля:
 #    id                  уникальное имя (латиница), нужно для логов и папки images/<id>/
@@ -18,27 +32,27 @@
 #                        (по умолчанию "(?i)(debug|unsigned)")
 #    multi_apk           true — брать APK всех архитектур, false — только один
 #                        (иначе берётся из repo.yml)
-#    prefer              какой APK взять при multi_apk: false
+#    prefer              какой APK считать главным, если места мало или multi_apk: false
 #                        (по умолчанию [universal, arm64-v8a])
 #    keep_versions       сколько версий хранить (иначе берётся из repo.yml)
 #    include_prereleases брать ли пре-релизы (иначе берётся из repo.yml)
+#    max_apk_mb          пропускать APK больше этого размера (иначе из repo.yml)
+#    icon_url            прямая ссылка на PNG-иконку, если автоматически не нашлась
+#    auto_metadata       false — не брать ничего автоматически из репозитория приложения
 #
 #  Тексты (строка — один язык для всех; словарь — по локалям):
-#    name                название приложения (по умолчанию берётся из APK)
+#    name                название приложения
 #    summary             краткое описание, до 80 символов
 #    description         полное описание
 #
 #  Прочие метаданные:
-#    categories          список категорий: Security, Connectivity, Internet,
-#                        System, Development, Multimedia, Writing и др.
+#    categories          список категорий (любые названия, они появятся в клиенте)
 #    license             SPDX-идентификатор лицензии (GPL-3.0-only, MIT, ...)
 #    author, author_email, website, source_code, issue_tracker,
 #    changelog, translation, donate
-#                        source_code / issue_tracker / changelog по умолчанию
-#                        ведут на GitHub-репозиторий приложения
 #    anti_features       список анти-фич F-Droid (Ads, Tracking, NonFreeNet, ...)
 #
-#  Скриншоты, иконку и баннер можно положить в папку
+#  Свои скриншоты, иконку и баннер можно положить в папку
 #    images/<id>/<локаль>/phoneScreenshots/1.png, 2.png ...
 #    images/<id>/<локаль>/icon.png
 #    images/<id>/<локаль>/featureGraphic.png
@@ -48,6 +62,8 @@
 # ─────────────────────────────────────────────────────────────
 
 apps:
+
+  # ═══════════════════ Шифрование и безопасность ═══════════════════
 
   - id: neuronencrypt
     github: RedstoHack/Neuron-Encrypt
@@ -83,6 +99,109 @@ apps:
     license: GPL-3.0-only
     website: https://theredhacker0345.gitlab.io/neuron-encrypt/
 
+  - id: mage
+    github: ElCruncharino/mage
+    enabled: true
+    signing_key_sha256: "b72ba7c9b6fe10c0aacc141cde5eb1ffe3e47d7473ca68b9cc339dd0d4fdcfa3"
+    name: Mage
+    summary:
+      ru: Шифрование файлов в формате age для Android
+      en-US: Mage is an Android GUI for age file encryption
+    description:
+      ru: |
+        Mage — графическое приложение для Android для шифрования файлов в формате age.
+        Построено на kage — реализации протокола age на Kotlin/JVM.
+        Название Mage — сокращение от «Mobile age».
+        Mage не связан официально с проектом age и не одобрен им.
+      en-US: |
+        Mage is an Android GUI for age file encryption, built on kage (a Kotlin/JVM implementation of the age protocol). "Mage" is short for Mobile age. Mage is not officially affiliated with or endorsed by the age project.
+    categories: [Security]
+    license: Apache-2.0
+    website: https://github.com/ElCruncharino/mage
+
+  - id: agepony
+    github: norsehorse-dev/AgePonyAndroid
+    name: AgePony
+    summary:
+      ru: Шифрование файлов и текста в формате age, подписи SSH-ключами
+      en-US: age encryption for files and text, SSH key signing
+    categories: [Security]
+
+  - id: droidfs
+    github: hardcore-sushi/DroidFS
+    name: DroidFS
+    summary:
+      ru: Зашифрованные хранилища файлов (gocryptfs и CryFS)
+      en-US: Encrypted file vaults (gocryptfs and CryFS)
+    categories: [Security]
+
+  - id: droidcrypt
+    github: umutcamliyurt/DroidCrypt
+    name: DroidCrypt
+    summary:
+      ru: Шифрование файлов на устройстве
+      en-US: On-device file encryption
+    categories: [Security]
+
+  - id: kryptos
+    github: swisslite/Kryptos
+    name: Kryptos
+    summary:
+      ru: Клавиатура, шифрующая сообщения в любом мессенджере (Signal Protocol)
+      en-US: Keyboard that encrypts messages in any messenger (Signal Protocol)
+    categories: [Security, Keyboard]
+
+  - id: encrypt-decrypt
+    github: R00tedbrain/Encrypt-Decrypt-AndroidAPK
+    summary:
+      ru: Шифрование текста и файлов (AES, ChaCha20-Poly1305)
+      en-US: Encrypt text and files (AES, ChaCha20-Poly1305)
+    categories: [Security]
+
+  - id: keepassdx
+    github: Kunzisoft/KeePassDX
+    # Берём libre-сборку (без рекламы и проприетарных компонентов)
+    asset_pattern: '(?i)libre.*\.apk$'
+    name: KeePassDX
+    summary:
+      ru: Менеджер паролей, совместимый с KeePass
+      en-US: KeePass-compatible password manager
+    categories: [Security, Password & 2FA]
+
+  - id: aegis
+    github: beemdevelopment/Aegis
+    name: Aegis Authenticator
+    summary:
+      ru: Двухфакторная аутентификация (TOTP/HOTP) с шифрованным хранилищем
+      en-US: Two-factor authentication (TOTP/HOTP) with an encrypted vault
+    categories: [Security, Password & 2FA]
+
+  - id: invizible
+    github: Gedsh/InviZible
+    name: InviZible Pro
+    summary:
+      ru: Tor, DNSCrypt и I2P в одном приложении
+      en-US: Tor, DNSCrypt and I2P in one app
+    categories: [Security, VPN & Proxy]
+
+  - id: shizuwall
+    github: AhmetCanArslan/ShizuWall
+    name: ShizuWall
+    summary:
+      ru: Файрвол без root через Shizuku
+      en-US: Rootless firewall powered by Shizuku
+    categories: [Security, System]
+
+  - id: leon
+    github: leon-cleaning-services/leon
+    name: Léon
+    summary:
+      ru: Удаляет трекеры и лишние параметры из ссылок
+      en-US: Removes tracking parameters from URLs
+    categories: [Security, Internet]
+
+  # ═══════════════════ VPN, прокси, обход блокировок ═══════════════════
+
   - id: byebyedpi
     github: romanvht/ByeByeDPI
     enabled: true
@@ -113,7 +232,7 @@ apps:
         It is not a VPN service: Android VPN mode is only used to redirect traffic.
         Nothing is sent to a remote server, traffic is not encrypted and your IP
         is not hidden.
-    categories: [Connectivity, Security]
+    categories: [VPN & Proxy, Security]
     license: GPL-3.0-only
     website: https://byebyedpi.xyz
 
@@ -139,22 +258,371 @@ apps:
         v2rayNG is an Android client based on Xray-core. Supports VLESS, VMess,
         Trojan, Shadowsocks, Hysteria2 and more, with subscriptions, routing rules
         and per-app proxy.
-    categories: [Connectivity, Internet]
+    categories: [VPN & Proxy]
     license: GPL-3.0-only
 
-  - id: mage
-    github: ElCruncharino/mage
-    enabled: true
-    signing_key_sha256: "b72ba7c9b6fe10c0aacc141cde5eb1ffe3e47d7473ca68b9cc339dd0d4fdcfa3"
-    name: Mage
+  - id: karing
+    github: KaringX/karing
+    name: Karing
     summary:
-      ru: Mage — это графический интерфейс пользователя для Android, предназначенный для шифрования файлов
-      en-US: Mage is an Android GUI for age file encryption
+      ru: Прокси-клиент на базе sing-box с подписками Clash / V2Ray
+      en-US: sing-box based proxy client with Clash / V2Ray subscriptions
+    categories: [VPN & Proxy]
+
+  - id: hiddify
+    github: hiddify/hiddify-app
+    name: Hiddify
+    summary:
+      ru: Мультипротокольный прокси-клиент на базе sing-box
+      en-US: Multi-protocol proxy client based on sing-box
+    categories: [VPN & Proxy]
+
+  - id: nekobox
+    github: MatsuriDayo/NekoBoxForAndroid
+    name: NekoBox
+    summary:
+      ru: Прокси-клиент на базе sing-box
+      en-US: Proxy client powered by sing-box
+    categories: [VPN & Proxy]
+
+  - id: throne
+    github: throneproj/ThroneForAndroid
+    name: Throne
+    summary:
+      ru: Прокси-клиент на базе sing-box (бывший NekoBox for Android)
+      en-US: sing-box proxy client (formerly NekoBox for Android)
+    categories: [VPN & Proxy]
+
+  - id: wgtunnel
+    github: wgtunnel/android
+    name: WG Tunnel
+    summary:
+      ru: Клиент WireGuard и AmneziaWG с авто-туннелированием
+      en-US: WireGuard and AmneziaWG client with auto-tunneling
+    categories: [VPN & Proxy]
+
+  - id: olconnect
+    github: Oleglog/OlConnect
+    name: OlConnect
+    summary:
+      ru: VPN- и прокси-клиент (Xray, WebRTC-туннели)
+      en-US: VPN and proxy client (Xray, WebRTC tunnels)
+    categories: [VPN & Proxy]
+
+  - id: rawline
+    github: ttrroyy/RawlineMobile
+    name: Rawline
+    summary:
+      ru: Прокси-клиент на ядрах sing-box и Xray
+      en-US: Proxy client based on sing-box and Xray cores
+    categories: [VPN & Proxy]
+
+  - id: mrtt
+    github: ttrroyy/MRTT
+    name: MRTT
+    summary:
+      ru: VPN-туннель через TURN-серверы видеозвонков до своего VPS
+      en-US: VPN tunnel through video-call TURN servers to your VPS
+    categories: [VPN & Proxy]
+
+  - id: csqtt
+    github: amurcanov/csqtt
+    name: CSQTT
+    summary:
+      ru: Туннель через TURN/RTP, маскирующийся под звонок
+      en-US: Tunnel over TURN/RTP disguised as call media
+    categories: [VPN & Proxy]
+
+  - id: mcrf
+    github: vnenapravo7-source/mcrf
+    name: MCRF
+    summary:
+      ru: VPN и прокси с гибкой маршрутизацией
+      en-US: VPN and proxy with flexible routing
+    categories: [VPN & Proxy]
+
+  - id: focsq
+    github: luminescq/focsq
+    # Похоже, это программа для Windows/Linux. Если APK в релизах нет,
+    # приложение просто будет пропущено.
+    name: FOCSQ
+    summary:
+      ru: Клиент многопоточного QUIC/TURN-туннеля
+      en-US: Multithreaded QUIC/TURN tunnel client
+    categories: [VPN & Proxy]
+
+  # ═══════════════════ Мессенджеры и почта ═══════════════════
+
+  - id: session
+    github: session-foundation/session-android
+    asset_exclude: '(?i)(huawei|debug|unsigned)'
+    name: Session
+    summary:
+      ru: Анонимный мессенджер без номера телефона
+      en-US: Private messenger, no phone number required
+    categories: [Messaging, Security]
+
+  - id: simplex
+    github: simplex-chat/simplex-chat
+    name: SimpleX Chat
+    summary:
+      ru: Мессенджер без идентификаторов пользователей
+      en-US: Messenger without any user identifiers
+    categories: [Messaging, Security]
+
+  - id: deltachat
+    github: deltachat/deltachat-android
+    name: Delta Chat
+    summary:
+      ru: Мессенджер с шифрованием поверх электронной почты
+      en-US: Encrypted messenger over email
+    categories: [Messaging]
+
+  - id: element-x
+    github: element-hq/element-x-android
+    asset_exclude: '(?i)(gplay|debug|unsigned)'
+    name: Element X
+    summary:
+      ru: Клиент Matrix нового поколения
+      en-US: Next-generation Matrix client
+    categories: [Messaging]
+
+  - id: bitchat
+    github: permissionlesstech/bitchat-android
+    name: bitchat
+    summary:
+      ru: Децентрализованный мессенджер по Bluetooth mesh без интернета
+      en-US: Decentralized Bluetooth mesh chat, no internet needed
+    categories: [Messaging]
+
+  - id: thunderbird
+    github: thunderbird/thunderbird-android
+    # В этом репозитории также лежат релизы K-9 Mail — берём только Thunderbird
+    asset_pattern: '(?i)^thunderbird.*\.apk$'
+    asset_exclude: '(?i)(beta|daily|debug|unsigned)'
+    name: Thunderbird
+    summary:
+      ru: Почтовый клиент от Mozilla
+      en-US: Email app by Mozilla
+    categories: [Email]
+
+  - id: fossify-messages
+    github: FossifyOrg/Messages
+    asset_exclude: '(?i)(gplay|debug|unsigned)'
+    name: Fossify Messages
+    summary:
+      ru: Приложение для SMS и MMS без рекламы
+      en-US: Ad-free SMS and MMS app
+    categories: [Messaging]
+
+  # ═══════════════════ Файлы и обмен ═══════════════════
+
+  - id: materialfiles
+    github: zhanghai/MaterialFiles
+    name: Material Files
+    summary:
+      ru: Файловый менеджер в стиле Material Design
+      en-US: Material Design file manager
+    categories: [Files]
+
+  - id: amaze
+    github: TeamAmaze/AmazeFileManager
+    asset_exclude: '(?i)(play|debug|unsigned)'
+    name: Amaze File Manager
+    summary:
+      ru: Файловый менеджер с поддержкой root и архивов
+      en-US: File manager with root and archive support
+    categories: [Files]
+
+  - id: localsend
+    github: localsend/localsend
+    name: LocalSend
+    summary:
+      ru: Обмен файлами по локальной сети без интернета
+      en-US: Share files over your local network, no internet needed
+    categories: [Files]
+
+  - id: libretorrent
+    github: proninyaroslav/libretorrent
+    name: LibreTorrent
+    summary:
+      ru: Свободный торрент-клиент
+      en-US: Free and open-source torrent client
+    categories: [Internet, Files]
+
+  # ═══════════════════ Система и инструменты ═══════════════════
+
+  - id: magisk
+    github: topjohnwu/Magisk
+    # stub-*.apk — служебный файл, не берём
+    asset_pattern: '(?i)^Magisk.*\.apk$'
+    name: Magisk
+    summary:
+      ru: Root-доступ и модули без изменения системного раздела
+      en-US: Systemless root and modules
+    categories: [System]
+
+  - id: mmrl
+    github: MMRLApp/MMRL
+    name: MMRL
+    summary:
+      ru: Менеджер модулей Magisk, KernelSU и APatch
+      en-US: Module manager for Magisk, KernelSU and APatch
+    categories: [System]
+
+  - id: termux
+    github: termux/termux-app
+    # Сборки Termux на GitHub называются «debug», поэтому не исключаем их
+    asset_exclude: '(?i)unsigned'
+    name: Termux
+    summary:
+      ru: Эмулятор терминала и Linux-окружение
+      en-US: Terminal emulator and Linux environment
+    categories: [Development, System]
+
+  - id: apktool-m
+    github: Maximoff/Apktool-M-updates
+    name: Apktool M
+    summary:
+      ru: Декомпиляция, редактирование и сборка APK на устройстве
+      en-US: Decompile, edit and rebuild APKs on device
+    categories: [Development]
+
+  - id: universal-installer
+    github: pass-with-high-score/universal-installer
+    name: Universal Installer
+    summary:
+      ru: Установка APK, APKS, XAPK и APKM
+      en-US: Install APK, APKS, XAPK and APKM files
+    categories: [System]
+
+  - id: obtainium
+    github: ImranR98/Obtainium
+    # F-Droid-вариант исключён: у него другой packageName
+    asset_exclude: '(?i)(fdroid|debug|unsigned)'
+    name: Obtainium
+    summary:
+      ru: Обновления приложений напрямую из источников
+      en-US: Get app updates straight from the source
+    categories: [System]
+
+  - id: ai-edge-gallery
+    github: google-ai-edge/gallery
+    name: AI Edge Gallery
+    summary:
+      ru: Локальные ИИ-модели на устройстве без интернета
+      en-US: Run AI models locally on device
+    categories: [Development]
+
+  # ═══════════════════ Клавиатуры и лаунчеры ═══════════════════
+
+  - id: heliboard
+    github: HeliBorg/HeliBoard
+    name: HeliBoard
+    summary:
+      ru: Приватная клавиатура без доступа к интернету
+      en-US: Privacy-focused keyboard without internet access
+    categories: [Keyboard]
+
+  - id: simple-keyboard
+    github: rkkr/simple-keyboard
+    name: Simple Keyboard
+    summary:
+      ru: Лёгкая минималистичная клавиатура
+      en-US: Lightweight minimal keyboard
+    categories: [Keyboard]
+
+  - id: minimo
+    github: VaibhavLakhera/minimo-launcher
+    name: Minimo Launcher
+    summary:
+      ru: Минималистичный лаунчер
+      en-US: Minimal launcher
+    categories: [Launcher]
+
+  - id: ark-launcher
+    github: jrs8205/ARK-launcher
+    name: ARK Launcher
+    summary:
+      ru: Лёгкий современный лаунчер на Jetpack Compose
+      en-US: Lightweight modern launcher built with Jetpack Compose
+    categories: [Launcher]
+
+  - id: mojolauncher
+    github: MojoLauncher/MojoLauncher
+    name: MojoLauncher
+    summary:
+      ru: "Лаунчер Minecraft: Java Edition для Android"
+      en-US: "Minecraft: Java Edition launcher for Android"
+    categories: [Games]
+
+  # ═══════════════════ Прочее ═══════════════════
+
+  - id: graphene-camera
+    github: GrapheneOS/Camera
+    name: Camera (GrapheneOS)
+    summary:
+      ru: Приватное приложение камеры от GrapheneOS
+      en-US: Privacy-focused camera app by GrapheneOS
+    categories: [Multimedia]
+
+  - id: graphene-pdfviewer
+    github: GrapheneOS/PdfViewer
+    name: PDF Viewer (GrapheneOS)
+    summary:
+      ru: Безопасный просмотр PDF от GrapheneOS
+      en-US: Secure PDF viewer by GrapheneOS
+    categories: [Reading]
+
+  - id: catima
+    github: CatimaLoyalty/Android
+    name: Catima
+    summary:
+      ru: Карты лояльности, билеты и пропуска в одном месте
+      en-US: Loyalty cards, tickets and passes in one place
+    categories: [Money]
+
+  - id: obsidian
+    github: obsidianmd/obsidian-releases
+    name: Obsidian
+    summary:
+      ru: Заметки в Markdown с базой знаний
+      en-US: Markdown notes and knowledge base
+    categories: [Writing]
+
+  # ═══════════════════ Репозитории RedstoHack ═══════════════════
+  # Сейчас у этих приложений нет опубликованных релизов с APK на GitHub,
+  # поэтому они не появятся, пока автор не выложит релиз с APK.
+
+  - id: tvlauncher
+    github: RedstoHack/TVLauncher
+    name: TV Launcher
+    summary:
+      ru: Лаунчер для Android TV
+      en-US: Launcher for Android TV
     description:
-      ru: |
-        Mage — это графический интерфейс пользователя для Android, предназначенный для шифрования файлов , построенный на основе kage (разработка на Kotlin/JVM). (реализация протокола возраста). «Маг» — это сокращение от Mobile age (мобильный возраст ). Маг не является официально связан с проектом Age Project или получил от него одобрение.
-      en-US: |
-        Mage is an Android GUI for age file encryption, built on kage (a Kotlin/JVM implementation of the age protocol). "Mage" is short for Mobile age. Mage is not officially affiliated with or endorsed by the age project.
-    categories: [Security]
-    license: Apache-2.0
-    website: https://github.com/ElCruncharino/mage
+      ru: Репозитории от https://github.com/RedstoHack
+      en-US: Repositories from https://github.com/RedstoHack
+    website: https://github.com/RedstoHack
+    categories: [Launcher]
+
+  - id: voicechanger
+    github: RedstoHack/VoiceChangerAndroid
+    name: Voice Changer
+    summary:
+      ru: Офлайн-изменение голоса
+      en-US: Offline voice changer
+    description:
+      ru: Репозитории от https://github.com/RedstoHack
+      en-US: Repositories from https://github.com/RedstoHack
+    website: https://github.com/RedstoHack
+    categories: [Multimedia]
+
+  - id: tvrecorder
+    github: RedstoHack/TVRecorder
+    name: TV Recorder
+    description:
+      ru: Репозитории от https://github.com/RedstoHack
+      en-US: Repositories from https://github.com/RedstoHack
+    website: https://github.com/RedstoHack
+    categories: [Multimedia]
