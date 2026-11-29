@@ -58,11 +58,14 @@ SETTINGS_DEFAULTS = {
     "max_site_mb": 900,
     "auto_metadata": True,
     "max_screenshots": 4,
-    "storage": "releases",
+    "storage": "hybrid",
+    "data_branch": "fdroid-data",
     "release_tag": "repo",
 }
 
 RELEASE_ASSET_LIMIT = 1000  # максимум файлов в одном релизе GitHub
+GIT_FILE_LIMIT_MB = 99      # GitHub не принимает в git файлы больше 100 МБ
+GIT_PUSH_BATCH = 1500 * 1048576  # и не принимает push больше 2 ГБ за раз
 
 DEFAULT_EXCLUDE = r"(?i)(debug|unsigned)"
 DEFAULT_PREFER = ["universal", "arm64-v8a"]
@@ -242,7 +245,10 @@ def plan_app(session: requests.Session, app: dict, settings: dict) -> list[dict]
     keep = max(1, int(app.get("keep_versions", settings["keep_versions"])))
     allow_pre = bool(app.get("include_prereleases", settings["include_prereleases"]))
     multi = bool(app.get("multi_apk", settings["multi_apk"]))
-    max_bytes = float(app.get("max_apk_mb", settings["max_apk_mb"])) * 1048576
+    max_mb = float(app.get("max_apk_mb", settings["max_apk_mb"]))
+    if str(settings.get("storage", "hybrid")).lower() in ("git", "pages"):
+        max_mb = min(max_mb, GIT_FILE_LIMIT_MB)
+    max_bytes = max_mb * 1048576
 
     releases = fetch_releases(session, app["github"])
     if releases is None:
@@ -615,7 +621,8 @@ def write_metadata(appid: str, app: dict, releases_by_vc: dict[int, dict], setti
         yaml.safe_dump(meta, f, allow_unicode=True, sort_keys=False, width=1000)
 
 
-def write_fdroid_config(settings: dict, repo_url: str, icon_name: str, nosign: bool = False) -> None:
+def write_fdroid_config(settings: dict, repo_url: str, icon_name: str, nosign: bool = False,
+                        fdir: Path = FDROID_DIR) -> None:
     alias = os.environ.get("KEY_ALIAS", "").strip()
     storepass = os.environ.get("KEYSTORE_PASS", "")
     keypass = os.environ.get("KEY_PASS") or storepass
@@ -640,13 +647,13 @@ def write_fdroid_config(settings: dict, repo_url: str, icon_name: str, nosign: b
     if sdk:
         cfg["sdk_path"] = sdk
 
-    path = FDROID_DIR / "config.yml"
+    path = fdir / "config.yml"
     with open(path, "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, allow_unicode=True, sort_keys=False)
     os.chmod(path, 0o600)  # fdroid требует, чтобы файл с паролями был закрыт
 
 
-def write_categories(apps: list[dict]) -> None:
+def write_categories(apps: list[dict], fdir: Path = FDROID_DIR) -> None:
     """Новые версии fdroidserver берут список категорий из config/categories.yml."""
     cats: list[str] = []
     for app in apps:
@@ -656,7 +663,7 @@ def write_categories(apps: list[dict]) -> None:
                 cats.append(str(c))
     if not cats:
         return
-    d = FDROID_DIR / "config"
+    d = fdir / "config"
     d.mkdir(parents=True, exist_ok=True)
     with open(d / "categories.yml", "w", encoding="utf-8") as f:
         yaml.safe_dump({c: {"name": c} for c in cats}, f, allow_unicode=True, sort_keys=False)
@@ -681,7 +688,107 @@ def repo_cert() -> bytes:
     return res.stdout
 
 
+# ─────────────────── хранение репозитория в ветке git ───────────────────
+#
+#  Репозиторий лежит в отдельной ветке (fdroid-data) этого же GitHub-репозитория
+#  и раздаётся через raw.githubusercontent.com: файлы отдаются напрямую,
+#  без перенаправлений (клиент F-Droid их не поддерживает), папки работают.
+#  Чтобы ветка не разрасталась, после загрузки вся её история схлопывается
+#  в один коммит.
+
+def git_repo_url(settings: dict) -> str:
+    return (f"https://raw.githubusercontent.com/{github_repository()}/"
+            f"{quote(str(settings['data_branch']), safe='')}/repo")
+
+
+def git(*args: str, cwd: Path, check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess:
+    cmd = ["git", "-c", "user.name=fdroid-bot", "-c", "user.email=fdroid-bot@users.noreply.github.com",
+           "-c", "http.postBuffer=524288000", "-c", "core.quotepath=off", *args]
+    res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if check and res.returncode != 0:
+        token = os.environ.get("GITHUB_TOKEN", "")
+        err = (res.stderr or res.stdout).replace(token, "***") if token else (res.stderr or res.stdout)
+        raise FatalError(f"git {args[0]} завершился с ошибкой: {err.strip()[-800:]}")
+    return res
+
+
+def publish_git(settings: dict, fdir: Path = FDROID_DIR) -> None:
+    branch = str(settings["data_branch"])
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if not token:
+        raise FatalError("Не задан GITHUB_TOKEN — нечем загрузить файлы в ветку")
+    remote = f"https://x-access-token:{token}@github.com/{github_repository()}.git"
+    work = BUILD_DIR / "data"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+
+    log(f"== Публикую репозиторий в ветку {branch} ==")
+    git("init", "-q", cwd=work)
+    git("remote", "add", "origin", remote, cwd=work)
+    fetched = git("fetch", "-q", "--depth", "1", "origin", branch, cwd=work, check=False).returncode == 0
+    if fetched:
+        git("checkout", "-q", "-B", branch, "FETCH_HEAD", cwd=work)
+    else:
+        log(f"    ветки {branch} ещё нет — создаю")
+        git("checkout", "-q", "--orphan", branch, cwd=work)
+
+    # Новое содержимое: только repo/ (жёсткие ссылки, чтобы не занимать место)
+    if (work / "repo").exists():
+        shutil.rmtree(work / "repo")
+    shutil.copytree(fdir / "repo", work / "repo", copy_function=os.link)
+    (work / "README.md").write_text(
+        "Файлы F-Droid репозитория. Ветка обновляется автоматически, не редактируйте её вручную.\n",
+        encoding="utf-8")
+
+    index_names = {"index-v1.jar", "index-v1.json", "index-v2.json", "entry.jar", "entry.json",
+                   "index.xml", "index.jar", "index_unsigned.jar", "index.html", "index.css", "index.png"}
+    status = git("status", "--porcelain", "-uall", "--no-renames", cwd=work).stdout.splitlines()
+    changed = []
+    for line in status:
+        code, path = line[:2], line[3:].strip('"')
+        if "D" in code:
+            continue
+        if Path(path).name in index_names or not path.startswith("repo/"):
+            continue
+        changed.append(path)
+
+    # 1. Новые файлы партиями (у GitHub лимит 2 ГБ на один push)
+    batch, size, n = [], 0, 0
+    def flush():
+        nonlocal batch, size, n
+        if not batch:
+            return
+        n += 1
+        git("add", "--", *batch, cwd=work)
+        git("commit", "-q", "-m", f"Новые файлы, часть {n}", cwd=work)
+        log(f"    ↑ часть {n}: {len(batch)} файлов, {size / 1048576:.0f} МБ")
+        git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", "--force", cwd=work)
+        batch, size = [], 0
+    for path in sorted(changed):
+        fsize = (work / path).stat().st_size
+        if batch and size + fsize > GIT_PUSH_BATCH:
+            flush()
+        batch.append(path)
+        size += fsize
+    flush()
+
+    # 2. Индекс и удаление устаревших файлов — в самом конце
+    git("add", "-A", cwd=work)
+    if git("diff", "--cached", "--quiet", cwd=work, check=False).returncode != 0:
+        git("commit", "-q", "-m", "Обновление индекса", cwd=work)
+
+    # 3. Схлопываем историю в один коммит, чтобы старые APK не копились в ветке
+    tree = git("rev-parse", "HEAD^{tree}", cwd=work).stdout.strip()
+    commit = git("commit-tree", tree, "-m", "F-Droid репозиторий", cwd=work).stdout.strip()
+    git("push", "-q", "--force", "origin", f"{commit}:refs/heads/{branch}", cwd=work)
+    log(f"    ветка {branch} обновлена ({len(changed)} новых файлов)")
+
+
 # ─────────────────── хранение репозитория в Releases ───────────────────
+#  ВНИМАНИЕ: официальный клиент F-Droid не переходит по перенаправлениям,
+#  а GitHub отдаёт файлы релизов только через перенаправление. Поэтому этот
+#  режим с официальным клиентом НЕ работает. Оставлен на всякий случай.
 #
 #  В релизе GitHub нет папок, а F-Droid ищет иконки и скриншоты в подпапках
 #  (com.app/en-US/icon.png). Поэтому все такие пути в index-v2.json заменяются
@@ -764,19 +871,20 @@ def flatten_index(repo_dir: Path, out_dir: Path) -> list[Path]:
     return files
 
 
-def sign_index() -> None:
+def sign_index(fdir: Path = FDROID_DIR) -> None:
     log("== fdroid signindex ==")
     for name in ("entry.jar", "index-v1.jar"):
-        (FDROID_DIR / "repo" / name).unlink(missing_ok=True)
-    res = subprocess.run(["fdroid", "signindex"], cwd=FDROID_DIR)
+        (fdir / "repo" / name).unlink(missing_ok=True)
+    res = subprocess.run(["fdroid", "signindex"], cwd=fdir)
     if res.returncode != 0:
         raise FatalError("fdroid signindex завершился с ошибкой")
     for required in ("entry.jar", "index-v1.jar"):
-        if not (FDROID_DIR / "repo" / required).exists():
+        if not (fdir / "repo" / required).exists():
             raise FatalError(f"fdroid signindex не создал {required}")
 
 
-def sync_release(session: requests.Session, settings: dict, files: list[Path]) -> None:
+def sync_release(session: requests.Session, settings: dict, files: list[Path],
+                 fdir: Path = FDROID_DIR) -> None:
     """Загружает файлы репозитория в релиз и удаляет из него устаревшие."""
     repo = github_repository()
     tag = str(settings["release_tag"])
@@ -809,7 +917,7 @@ def sync_release(session: requests.Session, settings: dict, files: list[Path]) -
             break
         page += 1
 
-    index_files = [FDROID_DIR / "repo" / n for n in
+    index_files = [fdir / "repo" / n for n in
                    ("index-v1.json", "index-v1.jar", "index-v2.json", "entry.json", "entry.jar")]
     upload_url = release["upload_url"].split("{")[0]
 
@@ -863,7 +971,7 @@ def qr_svg(text: str) -> str:
 
 
 def build_site(settings: dict, repo_url: str, icon_src: Path, fingerprint: str,
-               apps_info: list[dict], signature: str, include_repo: bool) -> None:
+               apps_info: list[dict], signature: str, include_repo: bool, full_url: str = "") -> None:
     if SITE_DIR.exists():
         shutil.rmtree(SITE_DIR)
     SITE_DIR.mkdir(parents=True)
@@ -880,6 +988,21 @@ def build_site(settings: dict, repo_url: str, icon_src: Path, fingerprint: str,
         f'<br><a href="https://github.com/{e(a["github"])}">github.com/{e(a["github"])}</a></li>'
         for a in sorted(apps_info, key=lambda x: x["name"].lower())
     )
+    full_card = ""
+    if full_url:
+        full_add = f"{full_url}?fingerprint={fingerprint}"
+        full_link = re.sub(r"^https?://", "fdroidrepos://", full_url) + f"?fingerprint={fingerprint}"
+        full_card = f"""
+<div class="card">
+  <h2>Полный репозиторий — для Droid-ify, Neo Store и других клиентов</h2>
+  <p>Те же приложения, плюс APK больше 100 МБ. Работает только в клиентах, которые умеют
+  переходить по перенаправлениям (официальный F-Droid не умеет — для него репозиторий выше).
+  Добавляйте в один клиент только один из двух репозиториев.</p>
+  <p><a class="btn" href="{e(full_link)}">Добавить полный репозиторий</a></p>
+  <div class="qr">{qr_svg(full_add)}</div>
+  <p>Адрес:<br><code>{e(full_add)}</code></p>
+</div>
+"""
     fp_pretty = " ".join(fingerprint[i:i + 2] for i in range(0, len(fingerprint), 2)).upper()
     updated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -922,15 +1045,15 @@ a {{ color:var(--accent); }}
 </header>
 
 <div class="card">
-  <h2>Как подключить</h2>
-  <p>Откройте эту страницу на телефоне с установленным F-Droid (или Droid-ify, Neo Store) и нажмите кнопку:</p>
+  <h2>Как подключить{" (официальный F-Droid)" if full_url else ""}</h2>
+  <p>Откройте эту страницу на телефоне с установленным F-Droid и нажмите кнопку:</p>
   <p><a class="btn" href="{e(fdroid_link)}">Добавить в F-Droid</a></p>
   <p>Или отсканируйте QR-код в клиенте F-Droid:</p>
   <div class="qr">{qr_svg(add_url)}</div>
   <p>Или добавьте вручную:<br><code>{e(add_url)}</code></p>
   <p class="muted">Отпечаток ключа репозитория (SHA-256):<br><code>{e(fp_pretty)}</code></p>
 </div>
-
+{full_card}
 <div class="card">
   <h2>Приложения</h2>
   <ul>
@@ -988,6 +1111,38 @@ def prepare_build_dir() -> None:
     (FDROID_DIR / "repo" / "icons").mkdir(parents=True)
 
 
+def run_fdroid_update(fdir: Path, nosign: bool) -> None:
+    log("== fdroid update ==")
+    cmd = ["fdroid", "update", "--use-date-from-apk", "--pretty"]
+    if nosign:
+        cmd.append("--nosign")
+    if subprocess.run(cmd, cwd=fdir).returncode != 0:
+        raise FatalError("fdroid update завершился с ошибкой")
+
+
+def trim_for_release(repo_dir: Path, all_apks: list[tuple[str, int, str]]) -> None:
+    """В одном релизе GitHub не больше 1000 файлов. Если APK слишком много,
+    убираем самые старые версии у приложений, где версий больше всего."""
+    budget = RELEASE_ASSET_LIMIT - 150  # запас под иконки и индекс
+    present = [a for a in all_apks if (repo_dir / a[2]).exists()]
+    while len(present) > budget:
+        versions: dict[str, set[int]] = {}
+        for pkg, vc, _ in present:
+            versions.setdefault(pkg, set()).add(vc)
+        pkg = max(versions, key=lambda k: len(versions[k]))
+        if len(versions[pkg]) < 2:
+            warn("Слишком много APK для одного релиза даже с одной версией — часть файлов не опубликована")
+            for _, _, name in present[budget:]:
+                (repo_dir / name).unlink(missing_ok=True)
+            break
+        oldest = min(versions[pkg])
+        for p, vc, name in present:
+            if p == pkg and vc == oldest:
+                (repo_dir / name).unlink(missing_ok=True)
+        warn(f"[{pkg}] лимит 1000 файлов в релизе: версия {oldest} не попала в полный репозиторий")
+        present = [a for a in present if (repo_dir / a[2]).exists()]
+
+
 def run(args: argparse.Namespace) -> int:
     base_url = (args.base_url or "").rstrip("/")
     if not base_url.startswith("http"):
@@ -1013,8 +1168,11 @@ def run(args: argparse.Namespace) -> int:
 
     if not plan:
         raise FatalError("Не найдено ни одного APK — публиковать нечего")
-    use_releases = str(settings.get("storage", "releases")).lower() == "releases"
-    if not use_releases:
+    storage = str(settings.get("storage", "hybrid")).lower()
+    if storage not in ("hybrid", "git", "pages", "releases"):
+        raise FatalError(f"storage в repo.yml должен быть hybrid, git, pages или releases, а не {storage}")
+    use_releases = storage == "releases"
+    if storage == "pages":
         apply_budget(plan, settings)  # у GitHub Pages лимит размера сайта
 
     signature = compute_signature(plan)
@@ -1031,6 +1189,7 @@ def run(args: argparse.Namespace) -> int:
     prepare_build_dir()
 
     used_cache: set[Path] = set()
+    all_apks: list[tuple[str, int, str]] = []  # (packageName, versionCode, имя файла в repo/)
     apps_info: list[dict] = []
     seen_appids: set[str] = set()
 
@@ -1105,6 +1264,7 @@ def run(args: argparse.Namespace) -> int:
 
         for dst_name, src in staged.items():
             shutil.copy2(src, FDROID_DIR / "repo" / dst_name)
+            all_apks.append((appid_seen, int(dst_name[len(appid_seen) + 1:].split("_", 1)[0]), dst_name))
         auto = None
         if settings.get("auto_metadata") and app.get("auto_metadata", True):
             try:
@@ -1131,17 +1291,45 @@ def run(args: argparse.Namespace) -> int:
     shutil.copy2(icon_src, FDROID_DIR / icon_name)
     shutil.copy2(icon_src, FDROID_DIR / "repo" / "icons" / icon_name)
 
-    repo_url = releases_repo_url(settings) if use_releases else f"{base_url}/repo"
+    full_url = ""
+    if storage == "hybrid":
+        # 3a. Полный репозиторий (все APK, в т.ч. больше 100 МБ) — в Releases,
+        #     для клиентов, которые умеют переходить по перенаправлениям
+        full_dir = BUILD_DIR / "fdroid-full"
+        if full_dir.exists():
+            shutil.rmtree(full_dir)
+        shutil.copytree(FDROID_DIR, full_dir, copy_function=os.link)
+        trim_for_release(full_dir / "repo", all_apks)
+        full_url = releases_repo_url(settings)
+        write_fdroid_config(settings, full_url, icon_name, nosign=True, fdir=full_dir)
+        write_categories(apps, full_dir)
+        log("== Полный репозиторий (Releases) ==")
+        run_fdroid_update(full_dir, nosign=True)
+        files = flatten_index(full_dir / "repo", BUILD_DIR / "release")
+        sign_index(full_dir)
+        sync_release(session, settings, files, full_dir)
+        # кэш разбора APK пригодится второму запуску fdroid update
+        if (full_dir / "tmp").is_dir():
+            shutil.copytree(full_dir / "tmp", FDROID_DIR / "tmp", dirs_exist_ok=True)
+
+        # 3b. Основной репозиторий — ветка git, только APK до 100 МБ
+        limit = GIT_FILE_LIMIT_MB * 1048576
+        for f in sorted((FDROID_DIR / "repo").glob("*.apk")):
+            if f.stat().st_size > limit:
+                log(f"    {f.name} ({f.stat().st_size / 1048576:.0f} МБ) — только в полном репозитории")
+                f.unlink()
+        repo_url = git_repo_url(settings)
+        log("== Основной репозиторий (ветка git) ==")
+    elif storage == "git":
+        repo_url = git_repo_url(settings)
+    elif use_releases:
+        repo_url = releases_repo_url(settings)
+    else:
+        repo_url = f"{base_url}/repo"
+
     write_fdroid_config(settings, repo_url, icon_name, nosign=use_releases)
     write_categories(apps)
-
-    log("== fdroid update ==")
-    cmd = ["fdroid", "update", "--use-date-from-apk", "--pretty"]
-    if use_releases:
-        cmd.append("--nosign")
-    res = subprocess.run(cmd, cwd=FDROID_DIR)
-    if res.returncode != 0:
-        raise FatalError("fdroid update завершился с ошибкой")
+    run_fdroid_update(FDROID_DIR, nosign=use_releases)
 
     if use_releases:
         files = flatten_index(FDROID_DIR / "repo", BUILD_DIR / "release")
@@ -1151,11 +1339,13 @@ def run(args: argparse.Namespace) -> int:
         for required in ("index-v1.jar", "entry.jar"):
             if not (FDROID_DIR / "repo" / required).exists():
                 raise FatalError(f"fdroid update не создал подписанный {required}")
+        if storage in ("git", "hybrid"):
+            publish_git(settings)
 
     # 4. Сайт
     fingerprint = repo_fingerprint()
     build_site(settings, repo_url, icon_src, fingerprint, apps_info, signature,
-               include_repo=not use_releases)
+               include_repo=storage == "pages", full_url=full_url)
 
     # 5. Чистка кэша от старых APK
     if CACHE_DIR.exists():
