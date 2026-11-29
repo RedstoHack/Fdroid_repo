@@ -522,6 +522,17 @@ def apk_info(path: Path) -> tuple[str, int, str]:
         raise FatalError(f"Не удалось прочитать APK {path.name}: {e}")
 
 
+def apk_abis(path: Path) -> frozenset:
+    """Архитектуры нативного кода в APK (lib/<abi>/…). Пусто — APK без нативного кода."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            return frozenset(n.split("/")[1] for n in z.namelist()
+                             if n.startswith("lib/") and n.count("/") >= 2)
+    except zipfile.BadZipFile:
+        return frozenset()
+
+
 def write_metadata(appid: str, app: dict, releases_by_vc: dict[int, dict], settings: dict,
                    auto: dict | None = None, session: requests.Session | None = None) -> None:
     meta_dir = FDROID_DIR / "metadata"
@@ -1044,7 +1055,29 @@ def run(args: argparse.Namespace) -> int:
             warn(f"[{app['id']}] {e} — приложение пропущено в этой сборке")
             continue
 
-        for p, asset, apk, (appid, vc, vn) in pairs:
+        # F-Droid не принимает два APK с одинаковыми версией и архитектурами:
+        # из таких дублей оставляем предпочтительный (поле prefer), иначе с самым коротким именем
+        prefer = [str(w).lower() for w in (app.get("prefer") or DEFAULT_PREFER)]
+
+        def rank(item):
+            name = item[1]["name"].lower()
+            hit = next((i for i, w in enumerate(prefer) if w in name), len(prefer))
+            return (hit, len(name), name)
+
+        dedup: dict[tuple, str] = {}
+        kept = []
+        for item in sorted(pairs, key=rank):
+            p, asset, apk, (appid, vc, vn) = item
+            key = (appid, vc, apk_abis(apk))
+            if key in dedup:
+                log(f"    {asset['name']}: та же версия и архитектуры, что у {dedup[key]} — дубль пропущен")
+                continue
+            dedup[key] = asset["name"]
+            kept.append(item)
+        order = {id(x): i for i, x in enumerate(pairs)}
+        kept.sort(key=lambda x: order[id(x)])
+
+        for p, asset, apk, (appid, vc, vn) in kept:
             if app.get("package") and appid != app["package"]:
                 warn(f"[{app['id']}] {asset['name']}: packageName {appid}, "
                      f"а ожидался {app['package']} — APK пропущен")
