@@ -49,7 +49,7 @@
 
 apps:
 
-  - id: neuron-encrypt
+  - id: neuronencrypt
     github: RedstoHack/Neuron-Encrypt
     enabled: true
     name: Neuron Encrypt
@@ -81,6 +81,7 @@ apps:
         • No network or storage permissions (uses Storage Access Framework)
     categories: [Security]
     license: GPL-3.0-only
+    website: https://theredhacker0345.gitlab.io/neuron-encrypt/
 
   - id: byebyedpi
     github: romanvht/ByeByeDPI
@@ -141,14 +142,19 @@ apps:
     categories: [Connectivity, Internet]
     license: GPL-3.0-only
 
-  - id: age
-    github: FiloSottile/age
-    # Выключено: age — консольная утилита для Windows/macOS/Linux,
-    # Android-APK в её релизах нет, F-Droid её установить не сможет.
-    enabled: false
-    name: age
+  - id: mage
+    github: ElCruncharino/mage
+    enabled: true
+    signing_key_sha256: "b72ba7c9b6fe10c0aacc141cde5eb1ffe3e47d7473ca68b9cc339dd0d4fdcfa3"
+    name: Mage
     summary:
-      ru: Простое и современное шифрование файлов
-      en-US: Simple, modern and secure file encryption
+      ru: Mage — это графический интерфейс пользователя для Android, предназначенный для шифрования файлов
+      en-US: Mage is an Android GUI for age file encryption
+    description:
+      ru: |
+        Mage — это графический интерфейс пользователя для Android, предназначенный для шифрования файлов , построенный на основе kage (разработка на Kotlin/JVM). (реализация протокола возраста). «Маг» — это сокращение от Mobile age (мобильный возраст ). Маг не является официально связан с проектом Age Project или получил от него одобрение.
+      en-US: |
+        Mage is an Android GUI for age file encryption, built on kage (a Kotlin/JVM implementation of the age protocol). "Mage" is short for Mobile age. Mage is not officially affiliated with or endorsed by the age project.
     categories: [Security]
-    license: BSD-3-Clause
+    license: Apache-2.0
+    website: https://github.com/ElCruncharino/mage
