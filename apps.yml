@@ -319,6 +319,8 @@ apps:
 
   - id: mrtt
     github: ttrroyy/MRTT
+    # В релизах MRTT лежат ещё и APK CSQTT — берём только MRTT
+    asset_pattern: '(?i)^MRTT.*\.apk$'
     name: MRTT
     summary:
       ru: VPN-туннель через TURN-серверы видеозвонков до своего VPS
@@ -335,6 +337,8 @@ apps:
 
   - id: mcrf
     github: vnenapravo7-source/mcrf
+    # В релизе есть ещё служебные APK (anubis, engine-bs) — берём только основное приложение
+    asset_pattern: '(?i)^mcrf-android.*\.apk$'
     name: MCRF
     summary:
       ru: VPN и прокси с гибкой маршрутизацией
@@ -576,6 +580,8 @@ apps:
 
   - id: catima
     github: CatimaLoyalty/Android
+    # wear-release.apk — версия для часов Wear OS, на телефон не ставится
+    asset_exclude: '(?i)(wear|debug|unsigned)'
     name: Catima
     summary:
       ru: Карты лояльности, билеты и пропуска в одном месте
