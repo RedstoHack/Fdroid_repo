@@ -31,6 +31,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 import yaml
@@ -53,7 +54,15 @@ SETTINGS_DEFAULTS = {
     "release_notes": True,
     "release_notes_locale": "en-US",
     "multi_apk": True,
+    "max_apk_mb": 1900,
+    "max_site_mb": 900,
+    "auto_metadata": True,
+    "max_screenshots": 4,
+    "storage": "releases",
+    "release_tag": "fdroid",
 }
+
+RELEASE_ASSET_LIMIT = 1000  # максимум файлов в одном релизе GitHub
 
 DEFAULT_EXCLUDE = r"(?i)(debug|unsigned)"
 DEFAULT_PREFER = ["universal", "arm64-v8a"]
@@ -79,6 +88,18 @@ LOCALIZED = {
 }
 
 RELEASE_NOTES_LIMIT = 500
+SUMMARY_LIMIT = 80
+
+# Локали, которые берём из fastlane-метаданных репозитория приложения
+FASTLANE_LOCALES = {"en-US": "en-US", "en": "en-US", "en-GB": "en-US", "ru": "ru", "ru-RU": "ru"}
+FASTLANE_TEXTS = {"title.txt": "name", "short_description.txt": "summary", "full_description.txt": "description"}
+ICON_HINTS = [
+    re.compile(r"(?i)(^|/)(ic_launcher-playstore|ic_launcher-web|playstore[-_]icon|web_hi_res_512)\.png$"),
+    re.compile(r"(?i)/res/mipmap-xxxhdpi[^/]*/ic_launcher\.png$"),
+    re.compile(r"(?i)/res/mipmap-xxxhdpi[^/]*/ic_launcher_round\.png$"),
+    re.compile(r"(?i)/res/mipmap-xxhdpi[^/]*/ic_launcher\.png$"),
+    re.compile(r"(?i)/res/mipmap-xhdpi[^/]*/ic_launcher\.png$"),
+]
 
 
 class FatalError(Exception):
@@ -171,6 +192,11 @@ def github_session() -> requests.Session:
     token = os.environ.get("GITHUB_TOKEN")
     if token:
         s.headers["Authorization"] = f"Bearer {token}"
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+    retry = Retry(total=4, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504),
+                  allowed_methods=("GET",))
+    s.mount("https://", HTTPAdapter(max_retries=retry))
     return s
 
 
@@ -187,12 +213,11 @@ def fetch_releases(session: requests.Session, repo: str) -> list[dict] | None:
     return r.json()
 
 
-def select_assets(release: dict, app: dict, multi: bool) -> list[dict]:
-    """APK из релиза: все подходящие (multi) или один предпочтительный."""
+def apk_candidates(release: dict, app: dict) -> list[dict]:
+    """Все APK релиза, подходящие под asset_pattern / asset_exclude."""
     pattern = re.compile(app.get("asset_pattern") or r"\.apk$")
     exclude = app.get("asset_exclude", DEFAULT_EXCLUDE)
     exclude_re = re.compile(exclude) if exclude else None
-    prefer = app.get("prefer") or DEFAULT_PREFER
 
     candidates = [
         a for a in release.get("assets", [])
@@ -200,15 +225,16 @@ def select_assets(release: dict, app: dict, multi: bool) -> list[dict]:
         and pattern.search(a["name"])
         and not (exclude_re and exclude_re.search(a["name"]))
     ]
-    if not candidates:
-        return []
-    if multi:
-        return sorted(candidates, key=lambda a: a["name"])
+    return sorted(candidates, key=lambda a: a["name"])
+
+
+def preferred_asset(candidates: list[dict], app: dict) -> dict:
+    prefer = app.get("prefer") or DEFAULT_PREFER
     for word in prefer:
         for a in candidates:
             if str(word).lower() in a["name"].lower():
-                return [a]
-    return [candidates[0]]
+                return a
+    return candidates[0]
 
 
 def plan_app(session: requests.Session, app: dict, settings: dict) -> list[dict]:
@@ -216,6 +242,7 @@ def plan_app(session: requests.Session, app: dict, settings: dict) -> list[dict]
     keep = max(1, int(app.get("keep_versions", settings["keep_versions"])))
     allow_pre = bool(app.get("include_prereleases", settings["include_prereleases"]))
     multi = bool(app.get("multi_apk", settings["multi_apk"]))
+    max_bytes = float(app.get("max_apk_mb", settings["max_apk_mb"])) * 1048576
 
     releases = fetch_releases(session, app["github"])
     if releases is None:
@@ -223,23 +250,92 @@ def plan_app(session: requests.Session, app: dict, settings: dict) -> list[dict]
         return []
 
     picked = []
+    too_big: list[str] = []
     for rel in releases:
         if rel.get("draft"):
             continue
         if rel.get("prerelease") and not allow_pre:
             continue
-        assets = select_assets(rel, app, multi)
-        if not assets:
+        candidates = apk_candidates(rel, app)
+        fitting = [a for a in candidates if a["size"] <= max_bytes]
+        too_big += [a["name"] for a in candidates if a["size"] > max_bytes]
+        if not fitting:
             continue
+        preferred = preferred_asset(fitting, app)
+        assets = fitting if multi else [preferred]
         picked.append({
             "tag": rel.get("tag_name", ""),
             "notes": rel.get("body") or "",
+            "preferred": preferred["id"],
             "assets": [{k: a[k] for k in ("id", "name", "size", "updated_at", "browser_download_url")}
                        for a in assets],
         })
         if len(picked) >= keep:
             break
+
+    if too_big:
+        warn(f"[{app['id']}] пропущены APK больше лимита max_apk_mb: {', '.join(sorted(set(too_big))[:5])}")
+    if not picked:
+        # Подсказка для диагностики: что вообще лежит в последних релизах
+        lines = []
+        for rel in releases[:3]:
+            names = [a["name"] for a in rel.get("assets", [])] or ["(нет файлов)"]
+            flag = " [pre-release]" if rel.get("prerelease") else ""
+            lines.append(f"{rel.get('tag_name')}{flag}: {', '.join(names[:8])}")
+        if not releases:
+            lines.append("в репозитории нет ни одного релиза (Releases пуст)")
+        log(f"[{app['id']}] нет подходящих APK. Последние релизы:\n    " + "\n    ".join(lines))
     return picked
+
+
+def plan_size(picked: list[dict]) -> int:
+    return sum(a["size"] for p in picked for a in p["assets"])
+
+
+def apply_budget(plan: dict[str, list[dict]], settings: dict) -> None:
+    """Укладывает APK в лимит размера сайта (GitHub Pages ~1 ГБ).
+    По очереди: убирает старые версии, затем лишние архитектуры, затем самые большие приложения."""
+    budget = int(float(settings["max_site_mb"]) * 1048576)
+    total = sum(plan_size(p) for p in plan.values())
+    log(f"== Размер APK: {total / 1048576:.0f} МБ (лимит {budget / 1048576:.0f} МБ) ==")
+    if total <= budget:
+        return
+
+    def by_size():
+        return sorted(plan, key=lambda k: plan_size(plan[k]), reverse=True)
+
+    # 1. Только последняя версия
+    for app_id in by_size():
+        if total <= budget:
+            break
+        picked = plan[app_id]
+        if len(picked) > 1:
+            removed = plan_size(picked[1:])
+            plan[app_id] = picked[:1]
+            total -= removed
+            warn(f"[{app_id}] не хватает места: оставлена только последняя версия (-{removed / 1048576:.0f} МБ)")
+
+    # 2. Одна архитектура вместо всех
+    for app_id in by_size():
+        if total <= budget:
+            break
+        p = plan[app_id][0]
+        if len(p["assets"]) > 1:
+            before = plan_size(plan[app_id])
+            p["assets"] = [a for a in p["assets"] if a["id"] == p["preferred"]] or p["assets"][:1]
+            removed = before - plan_size(plan[app_id])
+            total -= removed
+            warn(f"[{app_id}] не хватает места: оставлен один APK {p['assets'][0]['name']} "
+                 f"(-{removed / 1048576:.0f} МБ)")
+
+    # 3. Убрать самые большие приложения
+    for app_id in by_size():
+        if total <= budget:
+            break
+        removed = plan_size(plan[app_id])
+        del plan[app_id]
+        total -= removed
+        warn(f"[{app_id}] не хватает места: приложение не опубликовано ({removed / 1048576:.0f} МБ)")
 
 
 def download(session: requests.Session, asset: dict) -> Path:
@@ -280,6 +376,132 @@ def fetch_previous_signature(base_url: str) -> str | None:
     return None
 
 
+# ───────────────────── автоматические метаданные ─────────────────────
+
+def fetch_repo_meta(session: requests.Session, repo: str) -> dict:
+    """Описание, лицензия, сайт и список файлов репозитория приложения."""
+    try:
+        r = session.get(f"{API}/repos/{repo}", timeout=30)
+        if r.status_code != 200:
+            return {}
+        info = r.json()
+        branch = info.get("default_branch") or "main"
+        lic = (info.get("license") or {}).get("spdx_id") or ""
+        result = {
+            "repo": repo,
+            "branch": branch,
+            "description": (info.get("description") or "").strip(),
+            "homepage": (info.get("homepage") or "").strip(),
+            "license": "" if lic in ("NOASSERTION", "") else lic,
+            "paths": {},
+        }
+        t = session.get(f"{API}/repos/{repo}/git/trees/{quote(branch, safe='')}",
+                        params={"recursive": "1"}, timeout=60)
+        if t.status_code == 200:
+            result["paths"] = {e["path"]: e.get("size", 0)
+                               for e in t.json().get("tree", []) if e.get("type") == "blob"}
+        return result
+    except (requests.RequestException, ValueError):
+        return {}
+
+
+def raw_url(meta: dict, path: str) -> str:
+    return f"https://raw.githubusercontent.com/{meta['repo']}/{quote(meta['branch'], safe='')}/{quote(path)}"
+
+
+def collect_auto(app: dict, meta: dict, settings: dict, session: requests.Session) -> dict:
+    """Тексты и картинки из fastlane/metadata/android репозитория + иконка из исходников."""
+    auto: dict = {"texts": {}, "files": [], "description": meta.get("description", ""),
+                  "license": meta.get("license", ""), "homepage": meta.get("homepage", "")}
+    paths: dict[str, int] = meta.get("paths") or {}
+    if not paths:
+        return auto
+
+    user_dir = IMAGES_DIR / app["id"]
+    user_has_icon = user_dir.is_dir() and any(user_dir.glob("*/icon.png"))
+    max_shots = int(settings.get("max_screenshots", 6))
+    marker = "fastlane/metadata/android/"
+
+    # Ищем fastlane: сначала в корне, потом в подпапках (android/fastlane, app/fastlane …)
+    entries: dict[str, list[tuple[str, str, str]]] = {}
+    for path in paths:
+        i = path.find(marker)
+        if i < 0 or (i > 0 and path[i - 1] != "/"):
+            continue
+        rest = path[i + len(marker):]
+        if "/" not in rest:
+            continue
+        locale, sub = rest.split("/", 1)
+        entries.setdefault(path[:i], []).append((locale, sub, path))
+
+    if entries:
+        prefix = min(entries, key=len)
+        items = entries[prefix]
+        # точная локаль (en-US, ru) важнее похожей (en, ru-RU)
+        items.sort(key=lambda x: (FASTLANE_LOCALES.get(x[0], "") != x[0], x[0], x[1]))
+        done: set[tuple[str, str]] = set()
+        shots: dict[str, list[tuple[str, str]]] = {}
+        for locale, sub, path in items:
+            loc = FASTLANE_LOCALES.get(locale)
+            if not loc or paths.get(path, 0) > 3 * 1048576:
+                continue
+            if sub in FASTLANE_TEXTS:
+                field = FASTLANE_TEXTS[sub]
+                own = app.get(field)
+                if (own and not isinstance(own, dict)) or (isinstance(own, dict) and loc in own) \
+                        or (field, loc) in done:
+                    continue
+                try:
+                    r = session.get(raw_url(meta, path), timeout=30)
+                    if r.ok and r.text.strip():
+                        auto["texts"].setdefault(field, {})[loc] = r.text.strip()
+                        done.add((field, loc))
+                except requests.RequestException:
+                    pass
+            elif sub == "images/icon.png" and not user_has_icon and not app.get("icon_url"):
+                if ("icon", loc) not in done:
+                    auto["files"].append((f"{loc}/icon.png", raw_url(meta, path)))
+                    done.add(("icon", loc))
+            elif re.fullmatch(r"images/featureGraphic\.(png|jpe?g)", sub):
+                if ("feature", loc) not in done and not (user_dir / loc / "featureGraphic.png").exists():
+                    auto["files"].append((f"{loc}/{sub.split('/')[-1]}", raw_url(meta, path)))
+                    done.add(("feature", loc))
+            elif re.fullmatch(r"images/phoneScreenshots/[^/]+\.(png|jpe?g)", sub, re.I):
+                if not (user_dir / loc / "phoneScreenshots").is_dir():
+                    shots.setdefault(loc, []).append((sub.split("/")[-1], path))
+        for loc, files in shots.items():
+            seen_names = set()
+            for name, path in sorted(files, key=lambda x: [int(t) if t.isdigit() else t
+                                                            for t in re.split(r"(\d+)", x[0])]):
+                if len(seen_names) >= max_shots or name in seen_names:
+                    continue
+                seen_names.add(name)
+                auto["files"].append((f"{loc}/phoneScreenshots/{name}", raw_url(meta, path)))
+
+    has_icon = user_has_icon or app.get("icon_url") or any(d.endswith("/icon.png") for d, _ in auto["files"])
+    if not has_icon:
+        # Нет иконки в fastlane — берём из исходников (ic_launcher-playstore.png, mipmap-xxxhdpi …)
+        candidates = [p for p in paths if "/test" not in p.lower() and "/debug/" not in p.lower()]
+        for hint in ICON_HINTS:
+            found = sorted((p for p in candidates if hint.search(p)), key=len)
+            if found:
+                auto["files"].append(("en-US/icon.png", raw_url(meta, found[0])))
+                break
+    return auto
+
+
+def download_small(session: requests.Session, url: str, dest: Path) -> bool:
+    try:
+        r = session.get(url, timeout=60)
+        if not r.ok or len(r.content) > 5 * 1048576:
+            return False
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(r.content)
+        return True
+    except requests.RequestException:
+        return False
+
+
 # ───────────────────────── APK и метаданные ─────────────────────────
 
 def apk_info(path: Path) -> tuple[str, int, str]:
@@ -300,7 +522,8 @@ def apk_info(path: Path) -> tuple[str, int, str]:
         raise FatalError(f"Не удалось прочитать APK {path.name}: {e}")
 
 
-def write_metadata(appid: str, app: dict, releases_by_vc: dict[int, dict], settings: dict) -> None:
+def write_metadata(appid: str, app: dict, releases_by_vc: dict[int, dict], settings: dict,
+                   auto: dict | None = None, session: requests.Session | None = None) -> None:
     meta_dir = FDROID_DIR / "metadata"
     loc_root = meta_dir / appid
     meta_dir.mkdir(parents=True, exist_ok=True)
@@ -311,6 +534,11 @@ def write_metadata(appid: str, app: dict, releases_by_vc: dict[int, dict], setti
         "IssueTracker": f"{repo_url}/issues",
         "Changelog": f"{repo_url}/releases",
     }
+    auto = auto or {"texts": {}, "files": []}
+    if auto.get("license"):
+        meta["License"] = auto["license"]
+    if auto.get("homepage"):
+        meta["WebSite"] = auto["homepage"]
     for key, field in FIELD_MAP.items():
         if app.get(key):
             meta[field] = str(app[key])
@@ -330,7 +558,12 @@ def write_metadata(appid: str, app: dict, releases_by_vc: dict[int, dict], setti
 
     # Тексты: строка → в .yml, словарь → файлы по локалям
     for key, (field, filename) in LOCALIZED.items():
-        value = app.get(key)
+        value = app.get(key) or auto["texts"].get(key)
+        if isinstance(app.get(key), dict) and auto["texts"].get(key):
+            value = {**auto["texts"][key], **app[key]}  # недостающие языки — из репозитория
+        if not value and key == "summary" and auto.get("description"):
+            desc = auto["description"]
+            value = desc if len(desc) <= SUMMARY_LIMIT else desc[:SUMMARY_LIMIT - 1].rstrip() + "…"
         if not value:
             continue
         if isinstance(value, dict):
@@ -353,7 +586,16 @@ def write_metadata(appid: str, app: dict, releases_by_vc: dict[int, dict], setti
             cl_dir.mkdir(parents=True, exist_ok=True)
             (cl_dir / f"{vc}.txt").write_text(notes + "\n", encoding="utf-8")
 
-    # Скриншоты/иконки из images/<id>/
+    # Картинки из репозитория приложения (fastlane) и иконка по ссылке icon_url
+    if session is not None:
+        files = list(auto["files"])
+        if app.get("icon_url"):
+            files.append(("en-US/icon.png", str(app["icon_url"])))
+        for dest, url in files:
+            if not download_small(session, url, loc_root / dest):
+                warn(f"[{app['id']}] не удалось скачать {url}")
+
+    # Скриншоты/иконки из images/<id>/ (важнее всего остального)
     custom = IMAGES_DIR / app["id"]
     if custom.is_dir():
         shutil.copytree(custom, loc_root, dirs_exist_ok=True)
@@ -362,7 +604,7 @@ def write_metadata(appid: str, app: dict, releases_by_vc: dict[int, dict], setti
         yaml.safe_dump(meta, f, allow_unicode=True, sort_keys=False, width=1000)
 
 
-def write_fdroid_config(settings: dict, base_url: str, icon_name: str) -> None:
+def write_fdroid_config(settings: dict, repo_url: str, icon_name: str, nosign: bool = False) -> None:
     alias = os.environ.get("KEY_ALIAS", "").strip()
     storepass = os.environ.get("KEYSTORE_PASS", "")
     keypass = os.environ.get("KEY_PASS") or storepass
@@ -370,7 +612,7 @@ def write_fdroid_config(settings: dict, base_url: str, icon_name: str) -> None:
         raise FatalError("Не заданы KEY_ALIAS и/или KEYSTORE_PASS (секреты репозитория)")
 
     cfg = {
-        "repo_url": f"{base_url}/repo",
+        "repo_url": repo_url,
         "repo_name": str(settings["name"]),
         "repo_description": str(settings["description"]),
         "repo_icon": icon_name,
@@ -380,6 +622,9 @@ def write_fdroid_config(settings: dict, base_url: str, icon_name: str) -> None:
         "keystorepass": storepass,
         "keypass": keypass,
     }
+    if nosign:
+        # fdroid update --nosign требует открытый ключ репозитория в конфиге
+        cfg["repo_pubkey"] = repo_cert().hex()
     sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
     if sdk:
         cfg["sdk_path"] = sdk
@@ -408,6 +653,11 @@ def write_categories(apps: list[dict]) -> None:
 
 def repo_fingerprint() -> str:
     """SHA-256 сертификата ключа репозитория (нужен клиентам F-Droid)."""
+    return hashlib.sha256(repo_cert()).hexdigest()
+
+
+def repo_cert() -> bytes:
+    """Сертификат ключа репозитория в DER."""
     alias = os.environ["KEY_ALIAS"].strip()
     storepass = os.environ["KEYSTORE_PASS"]
     res = subprocess.run(
@@ -417,7 +667,172 @@ def repo_fingerprint() -> str:
     )
     if res.returncode != 0 or not res.stdout:
         raise FatalError(f"keytool не смог прочитать ключ: {res.stderr.decode(errors='replace')}")
-    return hashlib.sha256(res.stdout).hexdigest()
+    return res.stdout
+
+
+# ─────────────────── хранение репозитория в Releases ───────────────────
+#
+#  В релизе GitHub нет папок, а F-Droid ищет иконки и скриншоты в подпапках
+#  (com.app/en-US/icon.png). Поэтому все такие пути в index-v2.json заменяются
+#  на плоские имена (com.app--en-US--icon-1a2b3c4d.png), после чего индекс
+#  подписывается заново (fdroid signindex).
+
+def github_repository() -> str:
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not repo:
+        raise FatalError("Не задан GITHUB_REPOSITORY (владелец/репозиторий этого F-Droid репозитория)")
+    return repo
+
+
+def releases_repo_url(settings: dict) -> str:
+    return f"https://github.com/{github_repository()}/releases/download/{settings['release_tag']}"
+
+
+def safe_asset_name(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", name)
+
+
+def flatten_index(repo_dir: Path, out_dir: Path) -> list[Path]:
+    """Готовит плоский набор файлов для релиза. Возвращает список файлов."""
+    index_path = repo_dir / "index-v2.json"
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    mapping: dict[str, str] = {}
+
+    def walk(node):
+        if isinstance(node, dict):
+            name = node.get("name")
+            if isinstance(name, str) and "sha256" in node and name.startswith("/") and "/" in name[1:]:
+                src = name[1:]
+                stem, dot, ext = src.rpartition(".")
+                flat = safe_asset_name(stem.replace("/", "--")) + f"-{node['sha256'][:8]}" + (dot + ext if dot else "")
+                mapping[src] = flat
+                node["name"] = "/" + flat
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    apk_count = sum(1 for f in repo_dir.iterdir() if f.suffix == ".apk")
+    walk(index)
+    if apk_count + len(mapping) + 6 > RELEASE_ASSET_LIMIT:
+        # Не помещаемся в лимит файлов релиза — убираем скриншоты
+        warn("Слишком много файлов для одного релиза — скриншоты не публикуются")
+        for pkg in index.get("packages", {}).values():
+            pkg.get("metadata", {}).pop("screenshots", None)
+        mapping.clear()
+        walk(index)
+
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True)
+    files: list[Path] = []
+    for src, flat in mapping.items():
+        if (repo_dir / src).is_file():
+            shutil.copy2(repo_dir / src, out_dir / flat)
+            files.append(out_dir / flat)
+    for f in repo_dir.iterdir():
+        if f.suffix == ".apk":
+            dst = out_dir / f.name
+            if not dst.exists():
+                os.link(f, dst)  # жёсткая ссылка: не тратим место на диске
+            files.append(dst)
+
+    data = json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    index_path.write_bytes(data)
+
+    entry_path = repo_dir / "entry.json"
+    entry = json.loads(entry_path.read_text(encoding="utf-8"))
+    entry["index"]["sha256"] = hashlib.sha256(data).hexdigest()
+    entry["index"]["size"] = len(data)
+    entry["diffs"] = {}  # диффы лежали бы в подпапке diff/, они не нужны
+    entry_path.write_text(json.dumps(entry, ensure_ascii=False, indent=2), encoding="utf-8")
+    return files
+
+
+def sign_index() -> None:
+    log("== fdroid signindex ==")
+    for name in ("entry.jar", "index-v1.jar"):
+        (FDROID_DIR / "repo" / name).unlink(missing_ok=True)
+    res = subprocess.run(["fdroid", "signindex"], cwd=FDROID_DIR)
+    if res.returncode != 0:
+        raise FatalError("fdroid signindex завершился с ошибкой")
+    for required in ("entry.jar", "index-v1.jar"):
+        if not (FDROID_DIR / "repo" / required).exists():
+            raise FatalError(f"fdroid signindex не создал {required}")
+
+
+def sync_release(session: requests.Session, settings: dict, files: list[Path]) -> None:
+    """Загружает файлы репозитория в релиз и удаляет из него устаревшие."""
+    repo = github_repository()
+    tag = str(settings["release_tag"])
+    r = session.get(f"{API}/repos/{repo}/releases/tags/{tag}", timeout=30)
+    if r.status_code == 404:
+        log(f"== Создаю релиз {tag} ==")
+        r = session.post(f"{API}/repos/{repo}/releases", timeout=30, json={
+            "tag_name": tag,
+            "name": "F-Droid repository",
+            "body": "Файлы F-Droid репозитория. Обновляются автоматически, не редактируйте вручную.",
+            "make_latest": "false",
+        })
+        if r.status_code not in (200, 201):
+            raise FatalError(f"Не удалось создать релиз {tag}: {r.status_code} {r.text[:300]}")
+    elif r.status_code != 200:
+        raise FatalError(f"Не удалось получить релиз {tag}: {r.status_code} {r.text[:300]}")
+    release = r.json()
+
+    # Полный список файлов релиза (постранично)
+    existing: dict[str, dict] = {}
+    page = 1
+    while True:
+        a = session.get(f"{API}/repos/{repo}/releases/{release['id']}/assets",
+                        params={"per_page": 100, "page": page}, timeout=30)
+        if a.status_code != 200:
+            raise FatalError(f"Не удалось получить файлы релиза: {a.status_code}")
+        batch = a.json()
+        existing.update({x["name"]: x for x in batch})
+        if len(batch) < 100:
+            break
+        page += 1
+
+    index_files = [FDROID_DIR / "repo" / n for n in
+                   ("index-v1.json", "index-v1.jar", "index-v2.json", "entry.json", "entry.jar")]
+    upload_url = release["upload_url"].split("{")[0]
+
+    def upload(path: Path) -> None:
+        name = path.name
+        if name in existing:
+            session.delete(f"{API}/repos/{repo}/releases/assets/{existing[name]['id']}", timeout=60)
+        for attempt in range(3):
+            try:
+                with open(path, "rb") as f:
+                    resp = session.post(upload_url, params={"name": name}, data=f, timeout=1800,
+                                        headers={"Content-Type": "application/octet-stream",
+                                                 "Content-Length": str(path.stat().st_size)})
+                if resp.status_code in (200, 201):
+                    return
+                err = f"{resp.status_code} {resp.text[:200]}"
+            except requests.RequestException as e:
+                err = str(e)
+            log(f"    повтор загрузки {name}: {err}")
+        raise FatalError(f"Не удалось загрузить {name} в релиз")
+
+    # 1. Новые APK и картинки (имена уникальны: в них versionCode или хэш)
+    new_files = [f for f in files if f.name not in existing
+                 or existing[f.name]["size"] != f.stat().st_size]
+    log(f"== Загружаю в релиз: {len(new_files)} новых файлов из {len(files)} ==")
+    for f in new_files:
+        log(f"    ↑ {f.name} ({f.stat().st_size / 1048576:.1f} МБ)")
+        upload(f)
+    # 2. Индекс — в самом конце, чтобы клиенты не увидели ссылки на ещё не загруженные файлы
+    for f in index_files:
+        upload(f)
+    # 3. Удаляем то, на что индекс больше не ссылается
+    keep = {f.name for f in files} | {f.name for f in index_files}
+    for name, asset in existing.items():
+        if name not in keep:
+            log(f"    ✕ {name}")
+            session.delete(f"{API}/repos/{repo}/releases/assets/{asset['id']}", timeout=60)
 
 
 # ───────────────────────── сайт ─────────────────────────
@@ -433,14 +848,15 @@ def qr_svg(text: str) -> str:
         return ""
 
 
-def build_site(settings: dict, base_url: str, icon_src: Path, fingerprint: str,
-               apps_info: list[dict], signature: str) -> None:
+def build_site(settings: dict, repo_url: str, icon_src: Path, fingerprint: str,
+               apps_info: list[dict], signature: str, include_repo: bool) -> None:
     if SITE_DIR.exists():
         shutil.rmtree(SITE_DIR)
-    shutil.copytree(FDROID_DIR / "repo", SITE_DIR / "repo")
+    SITE_DIR.mkdir(parents=True)
+    if include_repo:
+        shutil.copytree(FDROID_DIR / "repo", SITE_DIR / "repo")
     shutil.copy2(icon_src, SITE_DIR / icon_src.name)
 
-    repo_url = f"{base_url}/repo"
     add_url = f"{repo_url}?fingerprint={fingerprint}"
     fdroid_link = re.sub(r"^https?://", "fdroidrepos://", repo_url) + f"?fingerprint={fingerprint}"
     e = html.escape
@@ -583,6 +999,9 @@ def run(args: argparse.Namespace) -> int:
 
     if not plan:
         raise FatalError("Не найдено ни одного APK — публиковать нечего")
+    use_releases = str(settings.get("storage", "releases")).lower() == "releases"
+    if not use_releases:
+        apply_budget(plan, settings)  # у GitHub Pages лимит размера сайта
 
     signature = compute_signature(plan)
     previous = fetch_previous_signature(base_url)
@@ -611,28 +1030,35 @@ def run(args: argparse.Namespace) -> int:
         latest_version = ""
         staged: dict[str, Path] = {}
 
-        for p in picked:
-            for asset in p["assets"]:
-                apk = download(session, asset)
-                used_cache.add(apk)
-                appid, vc, vn = apk_info(apk)
-                if app.get("package") and appid != app["package"]:
-                    warn(f"[{app['id']}] {asset['name']}: packageName {appid}, "
-                         f"а ожидался {app['package']} — APK пропущен")
-                    continue
-                if appid_seen and appid != appid_seen:
-                    warn(f"[{app['id']}] {asset['name']}: другой packageName ({appid}), пропущен")
-                    continue
-                appid_seen = appid
-                releases_by_vc.setdefault(vc, p)
-                safe = re.sub(r"[^A-Za-z0-9._-]", "_", asset["name"])
-                dst_name = f"{appid}_{vc}_{safe}"
-                if dst_name in staged:
-                    continue
-                staged[dst_name] = apk
-                if not latest_version:
-                    latest_version = vn
-                log(f"    {asset['name']} → {appid} {vn} (versionCode {vc})")
+        try:
+            pairs = []
+            for p in picked:
+                for asset in p["assets"]:
+                    apk = download(session, asset)
+                    used_cache.add(apk)
+                    pairs.append((p, asset, apk, apk_info(apk)))
+        except FatalError as e:
+            warn(f"[{app['id']}] {e} — приложение пропущено в этой сборке")
+            continue
+
+        for p, asset, apk, (appid, vc, vn) in pairs:
+            if app.get("package") and appid != app["package"]:
+                warn(f"[{app['id']}] {asset['name']}: packageName {appid}, "
+                     f"а ожидался {app['package']} — APK пропущен")
+                continue
+            if appid_seen and appid != appid_seen:
+                warn(f"[{app['id']}] {asset['name']}: другой packageName ({appid}), пропущен")
+                continue
+            appid_seen = appid
+            releases_by_vc.setdefault(vc, p)
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", asset["name"])
+            dst_name = f"{appid}_{vc}_{safe}"
+            if dst_name in staged:
+                continue
+            staged[dst_name] = apk
+            if not latest_version:
+                latest_version = vn
+            log(f"    {asset['name']} → {appid} {vn} (versionCode {vc})")
 
         if not appid_seen or not staged:
             continue
@@ -643,10 +1069,17 @@ def run(args: argparse.Namespace) -> int:
 
         for dst_name, src in staged.items():
             shutil.copy2(src, FDROID_DIR / "repo" / dst_name)
-        write_metadata(appid_seen, app, releases_by_vc, settings)
+        auto = None
+        if settings.get("auto_metadata") and app.get("auto_metadata", True):
+            try:
+                auto = collect_auto(app, fetch_repo_meta(session, app["github"]), settings, session)
+            except Exception as e:  # метаданные не должны ломать сборку
+                warn(f"[{app['id']}] не удалось получить метаданные из репозитория: {e}")
+        write_metadata(appid_seen, app, releases_by_vc, settings, auto, session)
+        title = ((auto or {}).get("texts", {}).get("name") or {})
         apps_info.append({
             "appid": appid_seen,
-            "name": display_name(app, appid_seen),
+            "name": display_name(app, title.get("ru") or title.get("en-US") or appid_seen),
             "version": latest_version,
             "github": app["github"],
         })
@@ -662,20 +1095,31 @@ def run(args: argparse.Namespace) -> int:
     shutil.copy2(icon_src, FDROID_DIR / icon_name)
     shutil.copy2(icon_src, FDROID_DIR / "repo" / "icons" / icon_name)
 
-    write_fdroid_config(settings, base_url, icon_name)
+    repo_url = releases_repo_url(settings) if use_releases else f"{base_url}/repo"
+    write_fdroid_config(settings, repo_url, icon_name, nosign=use_releases)
     write_categories(apps)
 
     log("== fdroid update ==")
-    res = subprocess.run(["fdroid", "update", "--use-date-from-apk", "--pretty"], cwd=FDROID_DIR)
+    cmd = ["fdroid", "update", "--use-date-from-apk", "--pretty"]
+    if use_releases:
+        cmd.append("--nosign")
+    res = subprocess.run(cmd, cwd=FDROID_DIR)
     if res.returncode != 0:
         raise FatalError("fdroid update завершился с ошибкой")
-    for required in ("index-v1.jar", "entry.jar"):
-        if not (FDROID_DIR / "repo" / required).exists():
-            raise FatalError(f"fdroid update не создал подписанный {required}")
+
+    if use_releases:
+        files = flatten_index(FDROID_DIR / "repo", BUILD_DIR / "release")
+        sign_index()
+        sync_release(session, settings, files)
+    else:
+        for required in ("index-v1.jar", "entry.jar"):
+            if not (FDROID_DIR / "repo" / required).exists():
+                raise FatalError(f"fdroid update не создал подписанный {required}")
 
     # 4. Сайт
     fingerprint = repo_fingerprint()
-    build_site(settings, base_url, icon_src, fingerprint, apps_info, signature)
+    build_site(settings, repo_url, icon_src, fingerprint, apps_info, signature,
+               include_repo=not use_releases)
 
     # 5. Чистка кэша от старых APK
     if CACHE_DIR.exists():
