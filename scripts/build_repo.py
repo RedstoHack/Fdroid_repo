@@ -59,7 +59,7 @@ SETTINGS_DEFAULTS = {
     "auto_metadata": True,
     "max_screenshots": 4,
     "storage": "releases",
-    "release_tag": "fdroid",
+    "release_tag": "repo",
 }
 
 RELEASE_ASSET_LIMIT = 1000  # максимум файлов в одном релизе GitHub
@@ -685,7 +685,10 @@ def github_repository() -> str:
 
 
 def releases_repo_url(settings: dict) -> str:
-    return f"https://github.com/{github_repository()}/releases/download/{settings['release_tag']}"
+    # fdroidserver требует, чтобы адрес репозитория заканчивался на /repo
+    if str(settings["release_tag"]) != "repo":
+        raise FatalError("release_tag в repo.yml должен быть «repo» (так требует F-Droid)")
+    return f"https://github.com/{github_repository()}/releases/download/repo"
 
 
 def safe_asset_name(name: str) -> str:
