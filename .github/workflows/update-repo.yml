@@ -1,8 +1,12 @@
 name: Обновление F-Droid репозитория
 
 on:
+  # Проверка обновлений каждые 5 часов (время UTC).
+  # Чтобы изменить частоту — поменяйте cron, например "0 */3 * * *" — каждые 3 часа.
   schedule:
     - cron: "0 */5 * * *"
+
+  # Пересборка сразу после изменения настроек, списка приложений или картинок
   push:
     branches: [main]
     paths:
@@ -13,6 +17,8 @@ on:
       - "scripts/**"
       - "requirements.txt"
       - ".github/workflows/update-repo.yml"
+
+  # Ручной запуск: Actions → «Обновление F-Droid репозитория» → Run workflow
   workflow_dispatch:
     inputs:
       force:
@@ -21,10 +27,11 @@ on:
         default: false
 
 permissions:
-  contents: read
+  contents: write   # нужно, чтобы загружать APK в релиз этого репозитория
   pages: write
   id-token: write
 
+# Не запускать две сборки одновременно
 concurrency:
   group: fdroid-repo
   cancel-in-progress: false
@@ -32,26 +39,21 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     outputs:
       changed: ${{ steps.build.outputs.changed }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Получить код
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Установить Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
 
-      - name: Установить зависимости
+      - name: Установить fdroidserver и зависимости
         run: pip install -r requirements.txt
-
-      - name: Кэш APK
-        uses: actions/cache@v4
-        with:
-          path: .apk-cache
-          key: apk-cache-${{ github.run_id }}
-          restore-keys: apk-cache-
 
       - name: Определить адрес сайта
         id: url
@@ -74,12 +76,12 @@ jobs:
           echo "base=$url" >> "$GITHUB_OUTPUT"
           echo "Адрес репозитория: $url/repo"
 
-      - name: Восстановить ключ подписи
+      - name: Восстановить ключ подписи репозитория
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::error::Не задан секрет KEYSTORE_BASE64"
+            echo "::error::Не задан секрет KEYSTORE_BASE64. См. README, раздел «Ключ подписи»."
             exit 1
           fi
           echo "$KEYSTORE_BASE64" | base64 -d > keystore.p12
@@ -116,5 +118,6 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - id: deployment
+      - name: Опубликовать на GitHub Pages
+        id: deployment
         uses: actions/deploy-pages@v4
