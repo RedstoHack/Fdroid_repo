@@ -433,7 +433,8 @@ def collect_auto(app: dict, meta: dict, settings: dict, session: requests.Sessio
         return auto
 
     user_dir = IMAGES_DIR / app["id"]
-    user_has_icon = user_dir.is_dir() and any(user_dir.glob("*/icon.png"))
+    user_has_icon = user_dir.is_dir() and (any(user_dir.glob("*/icon.*")) or any(
+        f.name.lower().split(".")[0] in ("icon", "ic_launcher", "logo") for f in user_dir.glob("*.*")))
     max_shots = int(settings.get("max_screenshots", 6))
     marker = "fastlane/metadata/android/"
 
@@ -633,28 +634,109 @@ def write_metadata(appid: str, app: dict, releases_by_vc: dict[int, dict], setti
                 warn(f"[{app['id']}] не удалось скачать {url}")
 
     # Скриншоты/иконки из images/<id>/ (важнее всего остального)
-    custom = IMAGES_DIR / app["id"]
-    if custom.is_dir():
-        for item in custom.iterdir():
-            if item.is_dir():  # images/<id>/<язык>/... — как есть
-                shutil.copytree(item, loc_root / item.name, dirs_exist_ok=True)
-            elif item.suffix.lower() in (".png", ".jpg", ".jpeg"):
-                # images/<id>/icon.png → для всех языков (F-Droid берёт en-US как запасной)
-                stem = item.stem
-                known = {"icon": "icon", "featuregraphic": "featureGraphic", "banner": "featureGraphic",
-                         "promographic": "promoGraphic", "tvbanner": "tvBanner"}
-                if stem.lower() in known:
-                    dest = loc_root / "en-US" / (known[stem.lower()] + item.suffix.lower().replace(".jpeg", ".jpg"))
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    for old in dest.parent.glob(known[stem.lower()] + ".*"):
-                        old.unlink()  # своя картинка заменяет найденную автоматически
-                    shutil.copy2(item, dest)
-                else:
-                    warn(f"[{app['id']}] images/{app['id']}/{item.name}: непонятное имя, "
-                         "ожидается icon.png или featureGraphic.png")
+    apply_custom_images(app, appid, loc_root)
 
     with open(meta_dir / f"{appid}.yml", "w", encoding="utf-8") as f:
         yaml.safe_dump(meta, f, allow_unicode=True, sort_keys=False, width=1000)
+
+
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico")
+GRAPHIC_ALIASES = {
+    "icon": "icon", "ic_launcher": "icon", "logo": "icon", "app_icon": "icon",
+    "featuregraphic": "featureGraphic", "feature_graphic": "featureGraphic", "banner": "featureGraphic",
+    "promographic": "promoGraphic", "tvbanner": "tvBanner",
+}
+
+
+def save_image_as(src: Path, dest_no_ext: Path, max_side: int = 0, label: str = "") -> bool:
+    """Сохраняет картинку настоящим PNG (F-Droid не принимает WebP/JPG под именем .png)."""
+    try:
+        from PIL import Image
+        with Image.open(src) as im:
+            im.load()
+            if getattr(im, "n_frames", 1) > 1:
+                im.seek(0)
+            im = im.convert("RGBA")
+            if max_side and max(im.size) > max_side:
+                im.thumbnail((max_side, max_side), Image.LANCZOS)
+            dest = dest_no_ext.with_suffix(".png")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            for old in dest.parent.glob(dest_no_ext.name + ".*"):
+                old.unlink()  # своя картинка заменяет найденную автоматически
+            im.save(dest, "PNG", optimize=True)
+            return True
+    except Exception as e:
+        warn(f"{label}: не удалось прочитать картинку {src.name} ({e}). "
+             "Сохраните её заново как PNG.")
+        return False
+
+
+def find_custom_dir(app: dict, appid: str) -> Path | None:
+    if not IMAGES_DIR.is_dir():
+        return None
+    wanted = {str(app["id"]).lower(), appid.lower()}
+    for d in IMAGES_DIR.iterdir():
+        if d.is_dir() and d.name.strip().lower() in wanted:
+            return d
+    return None
+
+
+def apply_custom_images(app: dict, appid: str, loc_root: Path) -> None:
+    label = f"[{app['id']}]"
+    # images/<id>.png прямо в папке images — тоже иконка
+    for f in IMAGES_DIR.glob("*") if IMAGES_DIR.is_dir() else []:
+        if f.is_file() and f.name.lower().split(".")[0] in {str(app["id"]).lower(), appid.lower()} \
+                and f.suffix.lower() in IMAGE_EXTS:
+            for other in loc_root.glob("*/icon.*"):
+                other.unlink()
+            if save_image_as(f, loc_root / "en-US" / "icon", 512, label):
+                log(f"    {label} своя иконка: images/{f.name}")
+    custom = find_custom_dir(app, appid)
+    if custom is None:
+        return
+    loose = [f for f in sorted(custom.iterdir()) if f.is_file() and f.suffix.lower() in IMAGE_EXTS]
+    # своя иконка/шапка в любом языке убирает найденные автоматически в других языках
+    for d in custom.iterdir():
+        if d.is_dir():
+            for f in d.iterdir():
+                kind = GRAPHIC_ALIASES.get(f.name.lower().split(".")[0])
+                if f.is_file() and kind:
+                    for other in loc_root.glob(f"*/{kind}.*"):
+                        if other.parent.name != d.name:
+                            other.unlink()
+    for item in sorted(custom.iterdir()):
+        rel = f"images/{custom.name}/{item.name}"
+        if item.is_dir():
+            # images/<id>/<язык>/... — как есть, но каждая картинка пересохраняется настоящим PNG
+            for f in item.rglob("*"):
+                if not f.is_file():
+                    continue
+                out = loc_root / item.name / f.relative_to(item)
+                base = f.name.lower().split(".")[0]
+                if f.suffix.lower() in IMAGE_EXTS and f.parent == item and base in GRAPHIC_ALIASES:
+                    save_image_as(f, out.parent / GRAPHIC_ALIASES[base], 512 if base in ("icon", "ic_launcher", "logo") else 0, label)
+                elif f.suffix.lower() in IMAGE_EXTS:
+                    save_image_as(f, out.parent / out.name.split(".")[0], 0, label)
+                else:
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, out)
+        elif item.suffix.lower() in IMAGE_EXTS:
+            base = item.name.lower().split(".")[0]  # icon.png.png → icon
+            kind = GRAPHIC_ALIASES.get(base)
+            if kind is None and base in {str(app["id"]).lower(), appid.lower()}:
+                kind = "icon"
+            if kind is None and len(loose) == 1:
+                kind = "icon"  # единственная картинка в папке — считаем иконкой
+            if kind is None:
+                warn(f"{label} {rel}: непонятное имя, ожидается icon.png или featureGraphic.png")
+                continue
+            # своя картинка важнее найденных автоматически во всех языках
+            for other in loc_root.glob(f"*/{kind}.*"):
+                other.unlink()
+            if save_image_as(item, loc_root / "en-US" / kind, 512 if kind == "icon" else 0, label):
+                log(f"    {label} своя картинка ({kind}): {rel}")
+        elif item.suffix.lower() == ".svg":
+            warn(f"{label} {rel}: SVG F-Droid не поддерживает, нужен PNG")
 
 
 def write_fdroid_config(settings: dict, repo_url: str, icon_name: str, nosign: bool = False,
@@ -1244,6 +1326,8 @@ def build_site(settings: dict, repo_url: str, icon_src: Path, fingerprint: str,
         img = '<span class="ai ph"></span>' if show_icons else ""
         if show_icons:
             src = site_app_icon(a["appid"])
+            if not src:
+                warn(f"[{a.get('id', a['appid'])}] нет иконки — положите images/{a.get('id', a['appid'])}/icon.png")
             if src:
                 dst = f"icons/{a['appid']}{src.suffix.lower()}"
                 shutil.copy2(src, SITE_DIR / dst)
