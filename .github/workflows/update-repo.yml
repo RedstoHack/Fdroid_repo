@@ -39,10 +39,22 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # первая сборка (загрузка всех APK) может идти долго
+    timeout-minutes: 240
     outputs:
       changed: ${{ steps.build.outputs.changed }}
     steps:
+      - name: Освободить место на диске
+        # На сервере GitHub ~20 ГБ свободно, а APK всех приложений занимают больше.
+        # Удаляем ненужные нам предустановленные пакеты (Android SDK оставляем: нужен apksigner).
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost \
+                      /opt/hostedtoolcache/CodeQL /usr/local/lib/android/sdk/ndk \
+                      /usr/share/swift /usr/local/share/powershell || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
       - name: Получить код
         uses: actions/checkout@v4
 
@@ -102,7 +114,10 @@ jobs:
 
       - name: Удалить ключ
         if: always()
-        run: rm -f keystore.p12 build/fdroid/config.yml
+        run: |
+          rm -f keystore.p12 build/fdroid/config.yml build/fdroid-full/config.yml
+          rm -rf build/data
+          df -h /
 
       - name: Загрузить сайт
         if: steps.build.outputs.changed == 'true'
