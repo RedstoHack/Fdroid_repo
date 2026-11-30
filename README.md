@@ -65,7 +65,10 @@ https://<ваш-логин>.github.io/<имя-репозитория>/
 - **Добавить приложение** → скопируйте блок в `apps.yml`, укажите `id` и `github`
 - **Убрать приложение временно** → `enabled: false`
 - **Описания приложений** → поля `name`, `summary`, `description` в `apps.yml`
+- **Иконка приложения** → `images/<id>/icon.png` (PNG 512×512, `<id>` — как в `apps.yml`).
+  Заменяет найденную автоматически. Шапка приложения в клиенте F-Droid → `images/<id>/featureGraphic.png` (1024×500)
 - **Скриншоты** → `images/<id>/ru/phoneScreenshots/1.png` (и `en-US/...`)
+- **Страница репозитория** → раздел `site:` в `repo.yml`: заголовок, шапка-картинка, цвет, текст, ссылки, подвал, свои стили
 - **Частота проверки** → строка `cron` в `.github/workflows/update-repo.yml`
   (`"0 */5 * * *"` — каждые 5 часов; время в UTC)
 - **Свой домен** → Settings → Secrets and variables → Actions → **Variables** →
