@@ -738,7 +738,13 @@ def git_push(work: Path, refspec: str, what: str) -> None:
     """push с повторами: GitHub иногда отвечает 500 на большие загрузки."""
     delays = [0, 30, 90, 180]
     last = ""
-    for i, delay in enumerate(delays):
+    fetched: set[str] = set()
+    fetched_bytes = 0
+    i = 0
+    skip_sleep = False
+    while i < len(delays):
+        delay = 0 if skip_sleep else delays[i]
+        skip_sleep = False
         if delay:
             log(f"    повтор через {delay} с ({what}): {last[-300:]}")
             time.sleep(delay)
@@ -751,6 +757,34 @@ def git_push(work: Path, refspec: str, what: str) -> None:
             last = last.replace(token, "***")
         if "GH001" in last or "exceeds GitHub's file size limit" in last:
             break  # файл больше 100 МБ — повтор не поможет
+        # Некоторые версии git при отправке читают старый файл ветки, которого
+        # у нас нет (мы их намеренно не скачиваем). Докачиваем ровно его и повторяем.
+        m = re.search(r"fetch ([0-9a-f]{40}) from promisor remote", last)
+        if m:
+            oid = m.group(1)
+            if oid in fetched or len(fetched) >= 5000 or fetched_bytes > 20 * 1073741824:
+                raise FatalError(f"git push ({what}): не удаётся получить объект {oid}: {last[-500:]}")
+            fetched.add(oid)
+            path = next((ln.split("\t", 1)[1] for ln in
+                         git("ls-tree", "-r", "HEAD", cwd=work, check=False).stdout.splitlines()
+                         if f" {oid}\t" in ln), "?")
+            ok = False
+            for d in (0, 10, 30):
+                time.sleep(d)
+                # штатная «ленивая» докачка git — только для этой одной команды
+                env = {**os.environ, "GIT_NO_LAZY_FETCH": "0", "GIT_TERMINAL_PROMPT": "0"}
+                if subprocess.run(["git", "cat-file", "-e", oid], cwd=work, env=env,
+                                  capture_output=True).returncode == 0:
+                    ok = True
+                    break
+            if not ok:
+                raise FatalError(f"git push ({what}): не удалось докачать {path} ({oid[:12]})")
+            sz = git("cat-file", "-s", oid, cwd=work, check=False).stdout.strip()
+            fetched_bytes += int(sz) if sz.isdigit() else 0
+            log(f"    git попросил старый файл {path} ({oid[:12]}, {int(sz or 0) / 1048576:.1f} МБ) — докачан")
+            skip_sleep = True
+            continue  # повтор сразу, без паузы и без траты попытки
+        i += 1
     raise FatalError(f"git push ({what}) не удался после {len(delays)} попыток: {last[-800:]}")
 
 
