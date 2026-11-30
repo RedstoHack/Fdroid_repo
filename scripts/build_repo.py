@@ -1256,16 +1256,26 @@ def qr_svg(text: str) -> str:
 
 
 def site_app_icon(appid: str) -> Path | None:
-    """Иконка приложения из готового индекса (для списка на странице)."""
-    try:
-        index = json.loads((FDROID_DIR / "repo" / "index-v2.json").read_text(encoding="utf-8"))
-        icon = index["packages"][appid]["metadata"].get("icon") or {}
+    """Иконка приложения для списка на странице: из основного или полного репозитория."""
+    release_dir = BUILD_DIR / "release"
+    for repo_dir in (FDROID_DIR / "repo", BUILD_DIR / "fdroid-full" / "repo"):
+        try:
+            index = json.loads((repo_dir / "index-v2.json").read_text(encoding="utf-8"))
+            icon = index["packages"][appid]["metadata"].get("icon") or {}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
         for loc in ("ru", "en-US", *icon.keys()):
-            name = (icon.get(loc) or {}).get("name")
-            if name and (FDROID_DIR / "repo" / name.lstrip("/")).is_file():
-                return FDROID_DIR / "repo" / name.lstrip("/")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass
+            name = ((icon.get(loc) or {}).get("name") or "").lstrip("/")
+            for base in (repo_dir, release_dir):  # в полном репозитории имена «плоские»
+                if name and (base / name).is_file():
+                    return base / name
+    # запасной вариант — исходная картинка из метаданных
+    for meta in (FDROID_DIR / "metadata" / appid, BUILD_DIR / "fdroid-full" / "metadata" / appid):
+        for loc in ("ru", "en-US"):
+            for f in sorted(meta.glob(f"{loc}/icon.*")):
+                return f
+        for f in sorted(meta.glob("*/icon.*")):
+            return f
     return None
 
 
