@@ -29,6 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -61,11 +62,12 @@ SETTINGS_DEFAULTS = {
     "storage": "hybrid",
     "data_branch": "fdroid-data",
     "release_tag": "repo",
+    "main_max_mb": 0,
 }
 
 RELEASE_ASSET_LIMIT = 1000  # максимум файлов в одном релизе GitHub
 GIT_FILE_LIMIT_MB = 99      # GitHub не принимает в git файлы больше 100 МБ
-GIT_PUSH_BATCH = 1500 * 1048576  # и не принимает push больше 2 ГБ за раз
+GIT_PUSH_BATCH = 300 * 1048576   # push больше 2 ГБ GitHub не принимает, большие часто падают с 500
 
 DEFAULT_EXCLUDE = r"(?i)(debug|unsigned)"
 DEFAULT_PREFER = ["universal", "arm64-v8a"]
@@ -353,22 +355,29 @@ def download(session: requests.Session, asset: dict) -> Path:
 
     log(f"    скачиваю: {asset['name']} ({asset['size'] / 1048576:.1f} МБ)")
     tmp = dest.with_name(dest.name + ".part")
-    try:
-        with session.get(asset["browser_download_url"], stream=True, timeout=120,
-                         headers={"Accept": "application/octet-stream"}) as r:
-            r.raise_for_status()
-            with open(tmp, "wb") as f:
-                for chunk in r.iter_content(1 << 20):
-                    f.write(chunk)
-    except requests.RequestException as e:
-        tmp.unlink(missing_ok=True)
-        raise FatalError(f"Не удалось скачать {asset['name']}: {e}")
-
-    if tmp.stat().st_size != asset["size"]:
-        tmp.unlink(missing_ok=True)
-        raise FatalError(f"Размер {asset['name']} не совпадает с заявленным, файл повреждён")
-    tmp.replace(dest)
-    return dest
+    err = ""
+    for attempt, delay in enumerate((0, 10, 30, 90)):
+        if delay:
+            log(f"    повтор через {delay} с: {err}")
+            time.sleep(delay)
+        try:
+            with session.get(asset["browser_download_url"], stream=True, timeout=120,
+                             headers={"Accept": "application/octet-stream"}) as r:
+                r.raise_for_status()
+                with open(tmp, "wb") as f:
+                    for chunk in r.iter_content(1 << 20):
+                        f.write(chunk)
+        except (requests.RequestException, OSError) as e:
+            err = str(e)[:200]
+            tmp.unlink(missing_ok=True)
+            continue
+        if tmp.stat().st_size != asset["size"]:
+            err = f"размер {tmp.stat().st_size} вместо {asset['size']}"
+            tmp.unlink(missing_ok=True)
+            continue
+        tmp.replace(dest)
+        return dest
+    raise FatalError(f"Не удалось скачать {asset['name']}: {err}")
 
 
 def fetch_previous_signature(base_url: str) -> str | None:
@@ -715,7 +724,9 @@ def git_repo_url(settings: dict) -> str:
 def git(*args: str, cwd: Path, check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess:
     cmd = ["git", "-c", "user.name=fdroid-bot", "-c", "user.email=fdroid-bot@users.noreply.github.com",
            "-c", "http.postBuffer=524288000", "-c", "core.quotepath=off", *args]
-    res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    # GIT_NO_LAZY_FETCH: никогда не докачивать старые файлы ветки (их у нас намеренно нет)
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
     if check and res.returncode != 0:
         token = os.environ.get("GITHUB_TOKEN", "")
         err = (res.stderr or res.stdout).replace(token, "***") if token else (res.stderr or res.stdout)
@@ -723,7 +734,43 @@ def git(*args: str, cwd: Path, check: bool = True, quiet: bool = False) -> subpr
     return res
 
 
+def git_push(work: Path, refspec: str, what: str) -> None:
+    """push с повторами: GitHub иногда отвечает 500 на большие загрузки."""
+    delays = [0, 30, 90, 180]
+    last = ""
+    for i, delay in enumerate(delays):
+        if delay:
+            log(f"    повтор через {delay} с ({what}): {last[-300:]}")
+            time.sleep(delay)
+        res = git("push", "-q", "--no-thin", "--force", "origin", refspec, cwd=work, check=False)
+        if res.returncode == 0:
+            return
+        token = os.environ.get("GITHUB_TOKEN", "")
+        last = (res.stderr or res.stdout).strip()
+        if token:
+            last = last.replace(token, "***")
+        if "GH001" in last or "exceeds GitHub's file size limit" in last:
+            break  # файл больше 100 МБ — повтор не поможет
+    raise FatalError(f"git push ({what}) не удался после {len(delays)} попыток: {last[-800:]}")
+
+
+def git_commit_index(work: Path, message: str) -> None:
+    """Коммит через «низкоуровневые» команды git: обычный git commit пытается
+    прочитать содержимое старых файлов, которых у нас намеренно нет."""
+    tree = git("write-tree", "--missing-ok", cwd=work).stdout.strip()
+    parent = git("rev-parse", "-q", "--verify", "HEAD", cwd=work, check=False).stdout.strip()
+    args = ["commit-tree", tree, "-m", message] + (["-p", parent] if parent else [])
+    commit = git(*args, cwd=work).stdout.strip()
+    git("update-ref", "HEAD", commit, cwd=work)
+
+
 def publish_git(settings: dict, fdir: Path = FDROID_DIR) -> None:
+    """Публикует fdir/repo в ветку data_branch.
+
+    Старые файлы ветки НЕ скачиваются (fetch --filter=blob:none): берутся только
+    коммит и список файлов. Этого достаточно, чтобы git загрузил на GitHub
+    лишь новые файлы, и не нужно места на диске под всю ветку.
+    """
     branch = str(settings["data_branch"])
     token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
@@ -734,66 +781,132 @@ def publish_git(settings: dict, fdir: Path = FDROID_DIR) -> None:
         shutil.rmtree(work)
     work.mkdir(parents=True)
 
-    log(f"== Публикую репозиторий в ветку {branch} ==")
+    log(f"== Публикую основной репозиторий в ветку {branch} ==")
     git("init", "-q", cwd=work)
     git("remote", "add", "origin", remote, cwd=work)
-    fetched = git("fetch", "-q", "--depth", "1", "origin", branch, cwd=work, check=False).returncode == 0
+    git("config", "remote.origin.promisor", "true", cwd=work)
+    git("config", "remote.origin.partialclonefilter", "blob:none", cwd=work)
+
+    # Есть ли ветка на GitHub? Ошибку сети нельзя принять за «ветки нет»:
+    # иначе всё содержимое было бы загружено заново.
+    exists = None
+    for delay in (0, 15, 60):
+        time.sleep(delay)
+        res = git("ls-remote", "--heads", "origin", f"refs/heads/{branch}", cwd=work, check=False)
+        if res.returncode == 0:
+            exists = bool(res.stdout.strip())
+            break
+    if exists is None:
+        raise FatalError(f"Не удалось связаться с GitHub (git ls-remote): {res.stderr.strip()[-300:]}")
+    fetched = False
+    if exists:
+        for delay in (0, 15, 60):
+            time.sleep(delay)
+            fetched = git("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin",
+                          f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+                          cwd=work, check=False).returncode == 0
+            if fetched:
+                break
+        if not fetched:
+            raise FatalError(f"Ветка {branch} есть, но получить её список файлов не удалось (git fetch)")
     if fetched:
-        git("checkout", "-q", "-B", branch, "FETCH_HEAD", cwd=work)
+        git("symbolic-ref", "HEAD", f"refs/heads/{branch}", cwd=work)
+        git("update-ref", f"refs/heads/{branch}", f"refs/remotes/origin/{branch}", cwd=work)
+        # только индекс, без выгрузки файлов (их содержимого у нас и нет)
+        git("read-tree", "HEAD", cwd=work)
     else:
         log(f"    ветки {branch} ещё нет — создаю")
-        git("checkout", "-q", "--orphan", branch, cwd=work)
+        git("symbolic-ref", "HEAD", f"refs/heads/{branch}", cwd=work)
 
-    # Новое содержимое: только repo/ (жёсткие ссылки, чтобы не занимать место)
-    if (work / "repo").exists():
-        shutil.rmtree(work / "repo")
+    # Новое содержимое: repo/ жёсткими ссылками (место на диске не тратится)
     shutil.copytree(fdir / "repo", work / "repo", copy_function=os.link)
     (work / "README.md").write_text(
         "Файлы F-Droid репозитория. Ветка обновляется автоматически, не редактируйте её вручную.\n",
         encoding="utf-8")
 
+    # Какие файлы новые: сравниваем хэши git (без чтения старого содержимого)
+    tracked = {}
+    for line in git("ls-files", "-s", cwd=work).stdout.splitlines():
+        meta, path = line.split("\t", 1)
+        tracked[path] = meta.split()[1]
     index_names = {"index-v1.jar", "index-v1.json", "index-v2.json", "entry.jar", "entry.json",
                    "index.xml", "index.jar", "index_unsigned.jar", "index.html", "index.css", "index.png"}
-    status = git("status", "--porcelain", "-uall", "--no-renames", cwd=work).stdout.splitlines()
-    changed = []
-    for line in status:
-        code, path = line[:2], line[3:].strip('"')
-        if "D" in code:
+    new_files: list[str] = []
+    blob_ids: dict[str, str] = {}
+    for f in sorted((work / "repo").rglob("*")):
+        if not f.is_file():
             continue
-        if Path(path).name in index_names or not path.startswith("repo/"):
+        rel = f.relative_to(work).as_posix()
+        if f.name in index_names:
             continue
-        changed.append(path)
+        if f.stat().st_size > GIT_FILE_LIMIT_MB * 1048576:
+            raise FatalError(f"{rel} больше {GIT_FILE_LIMIT_MB} МБ — в git его не загрузить")
+        h = hashlib.sha1(f"blob {f.stat().st_size}\0".encode())
+        with open(f, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        if tracked.get(rel) != h.hexdigest():
+            new_files.append(rel)
+            blob_ids[rel] = h.hexdigest()
+    new_mb = sum((work / r).stat().st_size for r in new_files) / 1048576
+    log(f"    файлов в ветке: {len(tracked)}, новых: {len(new_files)} ({new_mb:.0f} МБ)")
 
-    # 1. Новые файлы партиями (у GitHub лимит 2 ГБ на один push)
-    batch, size, n = [], 0, 0
-    def flush():
+    # 1. Новые файлы партиями (у GitHub лимит 2 ГБ на push; большие push чаще падают)
+    batch: list[str] = []
+    size = 0
+    n = 0
+
+    def flush() -> None:
         nonlocal batch, size, n
         if not batch:
             return
         n += 1
-        git("add", "--", *batch, cwd=work)
-        git("commit", "-q", "-m", f"Новые файлы, часть {n}", cwd=work)
+        for i in range(0, len(batch), 200):
+            git("add", "--", *batch[i:i + 200], cwd=work)
+        git_commit_index(work, f"Новые файлы, часть {n}")
         log(f"    ↑ часть {n}: {len(batch)} файлов, {size / 1048576:.0f} МБ")
-        git("push", "-q", "origin", f"HEAD:refs/heads/{branch}", "--force", cwd=work)
+        git_push(work, f"HEAD:refs/heads/{branch}", f"часть {n}")
+        # Загруженные файлы уже на GitHub — их копия внутри .git больше не нужна
+        for rel in batch:
+            sha = blob_ids[rel]
+            (work / ".git" / "objects" / sha[:2] / sha[2:]).unlink(missing_ok=True)
         batch, size = [], 0
-    for path in sorted(changed):
-        fsize = (work / path).stat().st_size
+
+    for rel in new_files:
+        fsize = (work / rel).stat().st_size
         if batch and size + fsize > GIT_PUSH_BATCH:
             flush()
-        batch.append(path)
+        batch.append(rel)
         size += fsize
     flush()
 
-    # 2. Индекс и удаление устаревших файлов — в самом конце
-    git("add", "-A", cwd=work)
-    if git("diff", "--cached", "--quiet", cwd=work, check=False).returncode != 0:
-        git("commit", "-q", "-m", "Обновление индекса", cwd=work)
+    # 2. Индекс и удаление устаревших файлов — в самом конце.
+    #    Неизменившиеся файлы не трогаем: их хэши уже в индексе.
+    gone = [p for p in tracked if not (work / p).is_file()]
+    for i in range(0, len(gone), 200):
+        git("rm", "-q", "--cached", "--", *gone[i:i + 200], cwd=work)
+    last = [f.relative_to(work).as_posix() for f in (work / "repo").rglob("*")
+            if f.is_file() and f.name in index_names]
+    last.append("README.md")
+    git("add", "--", *last, cwd=work)
+    git_commit_index(work, "Обновление индекса")
 
-    # 3. Схлопываем историю в один коммит, чтобы старые APK не копились в ветке
+    # 3. Схлопываем историю в один коммит, чтобы старые APK не копились в ветке.
+    #    Коммит без родителя git не может сравнить с тем, что уже на GitHub,
+    #    и отправил бы ВСЕ файлы заново. Поэтому сначала отправляется
+    #    временный коммит-связка (родители: новый коммит и текущая ветка) —
+    #    так уходит только индекс, — а затем ветка переставляется на новый коммит.
     tree = git("rev-parse", "HEAD^{tree}", cwd=work).stdout.strip()
-    commit = git("commit-tree", tree, "-m", "F-Droid репозиторий", cwd=work).stdout.strip()
-    git("push", "-q", "--force", "origin", f"{commit}:refs/heads/{branch}", cwd=work)
-    log(f"    ветка {branch} обновлена ({len(changed)} новых файлов)")
+    squash = git("commit-tree", tree, "-m", "F-Droid репозиторий", cwd=work).stdout.strip()
+    parents = ["-p", squash]
+    remote_tip = git("rev-parse", "-q", "--verify", f"refs/remotes/origin/{branch}",
+                     cwd=work, check=False).stdout.strip()
+    if remote_tip:
+        parents += ["-p", remote_tip]
+    link = git("commit-tree", tree, *parents, "-m", "связка (временно)", cwd=work).stdout.strip()
+    git_push(work, f"{link}:refs/heads/{branch}", "индекс")
+    git_push(work, f"{squash}:refs/heads/{branch}", "итоговый коммит")
+    log(f"    ветка {branch} обновлена")
 
 
 # ─────────────────── хранение репозитория в Releases ───────────────────
@@ -932,27 +1045,56 @@ def sync_release(session: requests.Session, settings: dict, files: list[Path],
                    ("index-v1.json", "index-v1.jar", "index-v2.json", "entry.json", "entry.jar")]
     upload_url = release["upload_url"].split("{")[0]
 
+    def remove_asset(name: str) -> None:
+        """Удаляет файл релиза с таким именем (в т.ч. недогруженный после обрыва)."""
+        aid = existing.pop(name, {}).get("id")
+        if aid is None:
+            # после обрыва загрузки GitHub может оставить «недогруженный» файл
+            page = 1
+            while aid is None:
+                r = session.get(f"{API}/repos/{repo}/releases/{release['id']}/assets",
+                                params={"per_page": 100, "page": page}, timeout=30)
+                if r.status_code != 200:
+                    return
+                items = r.json()
+                aid = next((x["id"] for x in items if x["name"] == name), None)
+                if len(items) < 100:
+                    break
+                page += 1
+        if aid is not None:
+            session.delete(f"{API}/repos/{repo}/releases/assets/{aid}", timeout=60)
+
     def upload(path: Path) -> None:
         name = path.name
         if name in existing:
-            session.delete(f"{API}/repos/{repo}/releases/assets/{existing[name]['id']}", timeout=60)
-        for attempt in range(3):
+            remove_asset(name)
+        err = ""
+        for attempt, delay in enumerate((0, 20, 60, 180)):
+            if delay:
+                log(f"    повтор загрузки {name} через {delay} с: {err}")
+                time.sleep(delay)
             try:
                 with open(path, "rb") as f:
-                    resp = session.post(upload_url, params={"name": name}, data=f, timeout=1800,
+                    resp = session.post(upload_url, params={"name": name}, data=f, timeout=(30, 1800),
                                         headers={"Content-Type": "application/octet-stream",
                                                  "Content-Length": str(path.stat().st_size)})
                 if resp.status_code in (200, 201):
                     return
                 err = f"{resp.status_code} {resp.text[:200]}"
+                if resp.status_code in (403, 429):
+                    # вторичный лимит GitHub: ждём сколько попросят
+                    wait = int(resp.headers.get("Retry-After") or 60)
+                    log(f"    лимит GitHub, жду {wait} с")
+                    time.sleep(min(wait, 600))
             except requests.RequestException as e:
-                err = str(e)
-            log(f"    повтор загрузки {name}: {err}")
-        raise FatalError(f"Не удалось загрузить {name} в релиз")
+                err = str(e)[:200]
+            remove_asset(name)  # убрать недогруженный остаток, иначе будет 422 already_exists
+        raise FatalError(f"Не удалось загрузить {name} в релиз: {err}")
 
     # 1. Новые APK и картинки (имена уникальны: в них versionCode или хэш)
     new_files = [f for f in files if f.name not in existing
-                 or existing[f.name]["size"] != f.stat().st_size]
+                 or existing[f.name]["size"] != f.stat().st_size
+                 or existing[f.name].get("state", "uploaded") != "uploaded"]
     log(f"== Загружаю в релиз: {len(new_files)} новых файлов из {len(files)} ==")
     for f in new_files:
         log(f"    ↑ {f.name} ({f.stat().st_size / 1048576:.1f} МБ)")
@@ -1154,6 +1296,101 @@ def trim_for_release(repo_dir: Path, all_apks: list[tuple[str, int, str]]) -> No
         present = [a for a in present if (repo_dir / a[2]).exists()]
 
 
+def log_disk(stage: str) -> None:
+    try:
+        st = shutil.disk_usage(ROOT)
+        log(f"    диск ({stage}): свободно {st.free / 1073741824:.1f} ГБ из {st.total / 1073741824:.0f} ГБ")
+    except OSError:
+        pass
+
+
+def preflight(settings: dict, session: requests.Session) -> None:
+    """Проверка ключа, секретов и доступа к GitHub ДО долгого скачивания."""
+    log("== Проверяю ключ и доступы ==")
+    problems = []
+    if not KEYSTORE.exists():
+        problems.append(f"нет {KEYSTORE.name} (секрет KEYSTORE_BASE64)")
+    if not os.environ.get("KEY_ALIAS", "").strip() or not os.environ.get("KEYSTORE_PASS"):
+        problems.append("не заданы секреты KEY_ALIAS и/или KEYSTORE_PASS")
+    if not os.environ.get("GITHUB_TOKEN"):
+        problems.append("нет GITHUB_TOKEN")
+    for tool in ("fdroid", "keytool", "git"):
+        if not shutil.which(tool):
+            problems.append(f"не найдена программа {tool}")
+    if problems:
+        raise FatalError("Сборка невозможна: " + "; ".join(problems))
+    fp = repo_fingerprint()  # заодно проверяет пароль и алиас ключа
+    log(f"    ключ репозитория в порядке, отпечаток {fp[:16]}…")
+    storage = str(settings.get("storage", "hybrid")).lower()
+    if storage in ("hybrid", "git", "releases"):
+        repo = github_repository()
+        r = session.get(f"{API}/repos/{repo}", timeout=30)
+        if r.status_code != 200:
+            raise FatalError(f"Нет доступа к репозиторию {repo} через GitHub API: {r.status_code}")
+        if r.json().get("private"):
+            warn("Репозиторий приватный: raw.githubusercontent.com и файлы релизов будут недоступны "
+                 "приложениям F-Droid. Сделайте репозиторий публичным.")
+        if storage in ("hybrid", "releases"):
+            releases_repo_url(settings)  # проверка release_tag
+    log_disk("начало")
+
+
+def apply_main_budget(repo_dir: Path, all_apks: list[tuple[str, int, str]], settings: dict) -> None:
+    """Ограничение размера основного репозитория (ветка git), main_max_mb в repo.yml.
+    0 — без ограничения. Полный репозиторий в Releases это не затрагивает."""
+    budget = int(float(settings.get("main_max_mb") or 0) * 1048576)
+    present = [a for a in all_apks if (repo_dir / a[2]).exists()]
+    total = sum((repo_dir / a[2]).stat().st_size for a in present)
+    log(f"    APK в основном репозитории: {len(present)} шт., {total / 1048576:.0f} МБ"
+        + (f" (лимит {budget / 1048576:.0f} МБ)" if budget else ""))
+    if not budget or total <= budget:
+        return
+
+    def size_of(items):
+        return sum((repo_dir / a[2]).stat().st_size for a in items if (repo_dir / a[2]).exists())
+
+    def drop(items, why):
+        nonlocal total
+        removed = size_of(items)
+        for a in items:
+            (repo_dir / a[2]).unlink(missing_ok=True)
+        total -= removed
+        warn(f"[{items[0][0]}] {why} (-{removed / 1048576:.0f} МБ, есть в полном репозитории)")
+
+    def groups():
+        g: dict[str, list] = {}
+        for a in all_apks:
+            if (repo_dir / a[2]).exists():
+                g.setdefault(a[0], []).append(a)
+        return sorted(g.items(), key=lambda kv: size_of(kv[1]), reverse=True)
+
+    # 1. Старые версии у самых больших приложений
+    changed = True
+    while total > budget and changed:
+        changed = False
+        for pkg, items in groups():
+            vcs = sorted({a[1] for a in items})
+            if len(vcs) > 1:
+                drop([a for a in items if a[1] == vcs[0]], f"основной репозиторий: убрана версия {vcs[0]}")
+                changed = True
+                break
+    # 2. Одна архитектура вместо всех (оставляем universal / arm64-v8a)
+    for pkg, items in groups():
+        if total <= budget:
+            break
+        if len(items) > 1:
+            def rank(a):
+                n = a[2].lower()
+                return next((i for i, w in enumerate(DEFAULT_PREFER) if w in n), len(DEFAULT_PREFER))
+            keep = min(items, key=rank)
+            drop([a for a in items if a is not keep], f"основной репозиторий: оставлен только {keep[2]}")
+    # 3. Самые большие приложения целиком
+    for pkg, items in groups():
+        if total <= budget:
+            break
+        drop(items, "основной репозиторий: приложение не поместилось")
+
+
 def run(args: argparse.Namespace) -> int:
     base_url = (args.base_url or "").rstrip("/")
     if not base_url.startswith("http"):
@@ -1165,6 +1402,7 @@ def run(args: argparse.Namespace) -> int:
         raise FatalError("В apps.yml нет ни одного включённого приложения")
 
     session = github_session()
+    preflight(settings, session)
 
     # 1. Проверка обновлений
     log("== Проверяю релизы ==")
@@ -1203,6 +1441,7 @@ def run(args: argparse.Namespace) -> int:
     all_apks: list[tuple[str, int, str]] = []  # (packageName, versionCode, имя файла в repo/)
     apps_info: list[dict] = []
     seen_appids: set[str] = set()
+    incomplete = False  # True — что-то не скачалось; следующий запуск попробует снова
 
     for app in apps:
         picked = plan.get(app["id"])
@@ -1223,6 +1462,7 @@ def run(args: argparse.Namespace) -> int:
                     pairs.append((p, asset, apk, apk_info(apk)))
         except FatalError as e:
             warn(f"[{app['id']}] {e} — приложение пропущено в этой сборке")
+            incomplete = True
             continue
 
         # F-Droid не принимает два APK с одинаковыми версией и архитектурами:
@@ -1274,7 +1514,7 @@ def run(args: argparse.Namespace) -> int:
         seen_appids.add(appid_seen)
 
         for dst_name, src in staged.items():
-            shutil.copy2(src, FDROID_DIR / "repo" / dst_name)
+            os.link(src, FDROID_DIR / "repo" / dst_name)  # жёсткая ссылка: без копии на диске
             all_apks.append((appid_seen, int(dst_name[len(appid_seen) + 1:].split("_", 1)[0]), dst_name))
         auto = None
         if settings.get("auto_metadata") and app.get("auto_metadata", True):
@@ -1282,7 +1522,11 @@ def run(args: argparse.Namespace) -> int:
                 auto = collect_auto(app, fetch_repo_meta(session, app["github"]), settings, session)
             except Exception as e:  # метаданные не должны ломать сборку
                 warn(f"[{app['id']}] не удалось получить метаданные из репозитория: {e}")
-        write_metadata(appid_seen, app, releases_by_vc, settings, auto, session)
+        try:
+            write_metadata(appid_seen, app, releases_by_vc, settings, auto, session)
+        except Exception as e:  # ошибка в описаниях/картинках не должна валить всю сборку
+            warn(f"[{app['id']}] ошибка метаданных ({e}) — публикую с описанием только из apps.yml")
+            write_metadata(appid_seen, app, releases_by_vc, settings, None, None)
         title = ((auto or {}).get("texts", {}).get("name") or {})
         apps_info.append({
             "appid": appid_seen,
@@ -1293,6 +1537,7 @@ def run(args: argparse.Namespace) -> int:
 
     if not apps_info:
         raise FatalError("После проверки не осталось ни одного приложения")
+    log_disk("после скачивания")
 
     # 3. Иконка, конфиг, fdroid update
     icon_src = ROOT / str(settings["icon"])
@@ -1328,9 +1573,12 @@ def run(args: argparse.Namespace) -> int:
             if f.stat().st_size > limit:
                 log(f"    {f.name} ({f.stat().st_size / 1048576:.0f} МБ) — только в полном репозитории")
                 f.unlink()
-        repo_url = git_repo_url(settings)
         log("== Основной репозиторий (ветка git) ==")
+        apply_main_budget(FDROID_DIR / "repo", all_apks, settings)
+        repo_url = git_repo_url(settings)
+        log_disk("после полного репозитория")
     elif storage == "git":
+        apply_main_budget(FDROID_DIR / "repo", all_apks, settings)
         repo_url = git_repo_url(settings)
     elif use_releases:
         repo_url = releases_repo_url(settings)
@@ -1351,9 +1599,12 @@ def run(args: argparse.Namespace) -> int:
                 raise FatalError(f"fdroid update не создал подписанный {required}")
         if storage in ("git", "hybrid"):
             publish_git(settings)
+            log_disk("после публикации")
 
     # 4. Сайт
     fingerprint = repo_fingerprint()
+    if incomplete:
+        signature += "-incomplete"  # не совпадёт со следующей проверкой → будет повтор
     build_site(settings, repo_url, icon_src, fingerprint, apps_info, signature,
                include_repo=storage == "pages", full_url=full_url)
 
