@@ -635,7 +635,23 @@ def write_metadata(appid: str, app: dict, releases_by_vc: dict[int, dict], setti
     # Скриншоты/иконки из images/<id>/ (важнее всего остального)
     custom = IMAGES_DIR / app["id"]
     if custom.is_dir():
-        shutil.copytree(custom, loc_root, dirs_exist_ok=True)
+        for item in custom.iterdir():
+            if item.is_dir():  # images/<id>/<язык>/... — как есть
+                shutil.copytree(item, loc_root / item.name, dirs_exist_ok=True)
+            elif item.suffix.lower() in (".png", ".jpg", ".jpeg"):
+                # images/<id>/icon.png → для всех языков (F-Droid берёт en-US как запасной)
+                stem = item.stem
+                known = {"icon": "icon", "featuregraphic": "featureGraphic", "banner": "featureGraphic",
+                         "promographic": "promoGraphic", "tvbanner": "tvBanner"}
+                if stem.lower() in known:
+                    dest = loc_root / "en-US" / (known[stem.lower()] + item.suffix.lower().replace(".jpeg", ".jpg"))
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    for old in dest.parent.glob(known[stem.lower()] + ".*"):
+                        old.unlink()  # своя картинка заменяет найденную автоматически
+                    shutil.copy2(item, dest)
+                else:
+                    warn(f"[{app['id']}] images/{app['id']}/{item.name}: непонятное имя, "
+                         "ожидается icon.png или featureGraphic.png")
 
     with open(meta_dir / f"{appid}.yml", "w", encoding="utf-8") as f:
         yaml.safe_dump(meta, f, allow_unicode=True, sort_keys=False, width=1000)
@@ -1157,6 +1173,20 @@ def qr_svg(text: str) -> str:
         return ""
 
 
+def site_app_icon(appid: str) -> Path | None:
+    """Иконка приложения из готового индекса (для списка на странице)."""
+    try:
+        index = json.loads((FDROID_DIR / "repo" / "index-v2.json").read_text(encoding="utf-8"))
+        icon = index["packages"][appid]["metadata"].get("icon") or {}
+        for loc in ("ru", "en-US", *icon.keys()):
+            name = (icon.get(loc) or {}).get("name")
+            if name and (FDROID_DIR / "repo" / name.lstrip("/")).is_file():
+                return FDROID_DIR / "repo" / name.lstrip("/")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
 def build_site(settings: dict, repo_url: str, icon_src: Path, fingerprint: str,
                apps_info: list[dict], signature: str, include_repo: bool, full_url: str = "") -> None:
     if SITE_DIR.exists():
@@ -1166,17 +1196,66 @@ def build_site(settings: dict, repo_url: str, icon_src: Path, fingerprint: str,
         shutil.copytree(FDROID_DIR / "repo", SITE_DIR / "repo")
     shutil.copy2(icon_src, SITE_DIR / icon_src.name)
 
+    site = settings.get("site") or {}
+    if not isinstance(site, dict):
+        site = {}
+    e = html.escape
+    title = str(site.get("title") or settings["name"])
+    subtitle = str(site.get("subtitle") or settings["description"] or "")
+    accent = str(site.get("accent") or "#1f6feb")
+    accent_dark = str(site.get("accent_dark") or accent)
+    if not re.fullmatch(r"#[0-9A-Fa-f]{3,8}", accent):
+        warn(f"site.accent: «{accent}» — не цвет вида #1f6feb, использую стандартный")
+        accent = "#1f6feb"
+    if not re.fullmatch(r"#[0-9A-Fa-f]{3,8}", accent_dark):
+        accent_dark = accent
+
+    banner_html = ""
+    if site.get("banner"):
+        bsrc = ROOT / str(site["banner"])
+        if bsrc.is_file():
+            shutil.copy2(bsrc, SITE_DIR / ("banner" + bsrc.suffix.lower()))
+            banner_html = f'<img class="banner" src="banner{e(bsrc.suffix.lower())}" alt="">'
+        else:
+            warn(f"site.banner: файл {site['banner']} не найден")
+
+    links = site.get("links") or []
+    links_html = ""
+    if isinstance(links, list) and links:
+        items = [f'<a class="chip" href="{e(str(l.get("url", "")))}">{e(str(l.get("title") or l.get("url", "")))}</a>'
+                 for l in links if isinstance(l, dict) and l.get("url")]
+        links_html = f'<nav class="links">{"".join(items)}</nav>' if items else ""
+
+    intro = str(site.get("intro") or "").strip()
+    intro_html = f'<div class="card intro">{intro}</div>' if intro else ""
+    footer = str(site.get("footer") or "").strip()
+    custom_css = str(site.get("custom_css") or "")
+    show_apps = site.get("show_apps", True) is not False
+    show_icons = site.get("show_app_icons", True) is not False
+    show_full = site.get("show_full_repo", True) is not False
+
     add_url = f"{repo_url}?fingerprint={fingerprint}"
     fdroid_link = re.sub(r"^https?://", "fdroidrepos://", repo_url) + f"?fingerprint={fingerprint}"
-    e = html.escape
 
-    rows = "\n".join(
-        f'<li><b>{e(a["name"])}</b> <span class="v">{e(a["version"])}</span>'
-        f'<br><a href="https://github.com/{e(a["github"])}">github.com/{e(a["github"])}</a></li>'
-        for a in sorted(apps_info, key=lambda x: x["name"].lower())
-    )
+    rows = []
+    if show_icons:
+        (SITE_DIR / "icons").mkdir()
+    for a in sorted(apps_info, key=lambda x: x["name"].lower()):
+        img = '<span class="ai ph"></span>' if show_icons else ""
+        if show_icons:
+            src = site_app_icon(a["appid"])
+            if src:
+                dst = f"icons/{a['appid']}{src.suffix.lower()}"
+                shutil.copy2(src, SITE_DIR / dst)
+                img = f'<img class="ai" src="{e(dst)}" alt="" loading="lazy">'
+        summary = f'<div class="s">{e(a.get("summary", ""))}</div>' if a.get("summary") else ""
+        rows.append(
+            f'<li>{img}<div><b>{e(a["name"])}</b> <span class="v">{e(a["version"])}</span>{summary}'
+            f'<a class="gh" href="https://github.com/{e(a["github"])}">github.com/{e(a["github"])}</a></div></li>')
+    rows_html = "\n".join(rows)
+
     full_card = ""
-    if full_url:
+    if full_url and show_full:
         full_add = f"{full_url}?fingerprint={fingerprint}"
         full_link = re.sub(r"^https?://", "fdroidrepos://", full_url) + f"?fingerprint={fingerprint}"
         full_card = f"""
@@ -1190,28 +1269,44 @@ def build_site(settings: dict, repo_url: str, icon_src: Path, fingerprint: str,
   <p>Адрес:<br><code>{e(full_add)}</code></p>
 </div>
 """
+    apps_card = ""
+    if show_apps:
+        apps_card = f"""
+<div class="card">
+  <h2>Приложения ({len(apps_info)})</h2>
+  <ul class="apps">
+{rows_html}
+  </ul>
+</div>
+"""
     fp_pretty = " ".join(fingerprint[i:i + 2] for i in range(0, len(fingerprint), 2)).upper()
     updated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    footer_html = f'<footer class="muted">{footer}<br>Обновлено: {e(updated)}</footer>' if footer \
+        else f'<footer class="muted">Обновлено: {e(updated)}</footer>'
 
     page = f"""<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{e(settings["name"])}</title>
+<title>{e(title)}</title>
+<meta name="description" content="{e(subtitle)}">
 <link rel="icon" href="{e(icon_src.name)}">
 <style>
-:root {{ --bg:#f6f7f9; --card:#fff; --fg:#1b1f24; --muted:#5b6470; --accent:#1f6feb; --border:#d8dde3; }}
+:root {{ --bg:#f6f7f9; --card:#fff; --fg:#1b1f24; --muted:#5b6470; --accent:{accent}; --border:#d8dde3; }}
 @media (prefers-color-scheme: dark) {{
-  :root {{ --bg:#0f1216; --card:#171b21; --fg:#e6e9ed; --muted:#9aa4b0; --accent:#4c8dff; --border:#2a3038; }}
+  :root {{ --bg:#0f1216; --card:#171b21; --fg:#e6e9ed; --muted:#9aa4b0; --accent:{accent_dark}; --border:#2a3038; }}
 }}
 * {{ box-sizing:border-box; }}
 body {{ margin:0; background:var(--bg); color:var(--fg);
   font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }}
 main {{ max-width:760px; margin:0 auto; padding:32px 16px; }}
-header {{ display:flex; gap:16px; align-items:center; margin-bottom:24px; }}
-header img {{ width:72px; height:72px; border-radius:16px; }}
+.banner {{ width:100%; max-height:260px; object-fit:cover; border-radius:16px; display:block; margin-bottom:20px; }}
+header {{ display:flex; gap:16px; align-items:center; margin-bottom:16px; }}
+header img {{ width:72px; height:72px; border-radius:16px; flex:none; }}
 h1 {{ margin:0; font-size:1.6rem; }}
+.links {{ display:flex; flex-wrap:wrap; gap:8px; margin-bottom:20px; }}
+.chip {{ border:1px solid var(--border); background:var(--card); padding:4px 12px; border-radius:999px; text-decoration:none; }}
 .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:20px; margin-bottom:16px; }}
 .btn {{ display:inline-block; background:var(--accent); color:#fff; padding:10px 18px;
   border-radius:8px; text-decoration:none; font-weight:600; }}
@@ -1219,20 +1314,31 @@ code {{ word-break:break-all; font-size:.85rem; }}
 .muted {{ color:var(--muted); }}
 .qr {{ max-width:220px; background:#fff; padding:8px; border-radius:8px; }}
 .qr svg {{ width:100%; height:auto; display:block; }}
-ul {{ padding-left:20px; }} li {{ margin-bottom:8px; }}
+.apps {{ list-style:none; padding:0; margin:0; }}
+.apps li {{ display:flex; gap:12px; align-items:flex-start; padding:10px 0; border-top:1px solid var(--border); }}
+.apps li:first-child {{ border-top:0; }}
+.ai {{ width:44px; height:44px; border-radius:10px; flex:none; object-fit:cover; }}
+.ph {{ display:inline-block; background:var(--border); }}
+.s {{ color:var(--muted); font-size:.92rem; }}
+.gh {{ font-size:.85rem; word-break:break-all; }}
 .v {{ color:var(--muted); font-size:.9rem; }}
 a {{ color:var(--accent); }}
+.intro > :first-child {{ margin-top:0; }} .intro > :last-child {{ margin-bottom:0; }}
+footer {{ text-align:center; font-size:.9rem; margin-top:24px; }}
+{custom_css}
 </style>
 </head>
 <body>
 <main>
+{banner_html}
 <header>
   <img src="{e(icon_src.name)}" alt="">
-  <div><h1>{e(settings["name"])}</h1><div class="muted">{e(settings["description"])}</div></div>
+  <div><h1>{e(title)}</h1><div class="muted">{e(subtitle)}</div></div>
 </header>
-
+{links_html}
+{intro_html}
 <div class="card">
-  <h2>Как подключить{" (официальный F-Droid)" if full_url else ""}</h2>
+  <h2>Как подключить{" (официальный F-Droid)" if full_card else ""}</h2>
   <p>Откройте эту страницу на телефоне с установленным F-Droid и нажмите кнопку:</p>
   <p><a class="btn" href="{e(fdroid_link)}">Добавить в F-Droid</a></p>
   <p>Или отсканируйте QR-код в клиенте F-Droid:</p>
@@ -1241,13 +1347,8 @@ a {{ color:var(--accent); }}
   <p class="muted">Отпечаток ключа репозитория (SHA-256):<br><code>{e(fp_pretty)}</code></p>
 </div>
 {full_card}
-<div class="card">
-  <h2>Приложения</h2>
-  <ul>
-{rows}
-  </ul>
-  <p class="muted">Обновлено: {e(updated)}</p>
-</div>
+{apps_card}
+{footer_html}
 </main>
 </body>
 </html>
@@ -1562,8 +1663,13 @@ def run(args: argparse.Namespace) -> int:
             warn(f"[{app['id']}] ошибка метаданных ({e}) — публикую с описанием только из apps.yml")
             write_metadata(appid_seen, app, releases_by_vc, settings, None, None)
         title = ((auto or {}).get("texts", {}).get("name") or {})
+        summ = app.get("summary") or (auto or {}).get("texts", {}).get("summary") or ""
+        if isinstance(summ, dict):
+            summ = summ.get("ru") or summ.get("en-US") or next(iter(summ.values()), "")
         apps_info.append({
             "appid": appid_seen,
+            "id": app["id"],
+            "summary": str(summ),
             "name": display_name(app, title.get("ru") or title.get("en-US") or appid_seen),
             "version": latest_version,
             "github": app["github"],
