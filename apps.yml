@@ -21,6 +21,7 @@
 #  Все поля:
 #    id                  уникальное имя (латиница), нужно для логов и папки images/<id>/
 #    github              владелец/репозиторий на GitHub, откуда брать релизы
+#    gitlab              вместо github: группа/проект на gitlab.com (APK из Releases или Package Registry)
 #    enabled             false — временно убрать приложение из репозитория
 #    package             ожидаемый packageName APK. Если в релизе окажется другой —
 #                        приложение не попадёт в репозиторий (защита от подмены)
@@ -64,6 +65,17 @@
 apps:
 
   # ═══════════════════ Шифрование и безопасность ═══════════════════
+
+  # Neuron Encrypt с GitLab (основной источник). Если у него нет APK, будет взят
+  # вариант с GitHub ниже: при совпадении packageName в репозиторий попадает первый найденный.
+  - id: neuronencrypt-gitlab
+    gitlab: theredhacker0345/neuron-encrypt
+    name: Neuron Encrypt
+    summary:
+      ru: Локальное шифрование файлов без аккаунтов и интернета
+      en-US: Local file encryption. No accounts. No internet.
+    categories: [Security]
+    license: GPL-3.0-or-later
 
   - id: neuronencrypt
     github: RedstoHack/Neuron-Encrypt
@@ -122,6 +134,9 @@ apps:
   - id: agepony
     github: norsehorse-dev/AgePonyAndroid
     name: AgePony
+    # Релизы до 5.0.0 подписаны старым ключом, с 5.0.1 — новым. F-Droid не принимает оба сразу,
+    # поэтому берём только APK с новым ключом (отпечаток из README приложения).
+    signing_key_sha256: 1B:28:44:FA:FC:B9:B1:71:97:B8:8E:AD:54:E4:22:79:56:1C:D4:F9:A3:3E:C8:F1:E8:0A:AD:DA:9A:06:83:58
     summary:
       ru: Шифрование файлов и текста в формате age, подписи SSH-ключами
       en-US: age encryption for files and text, SSH key signing
