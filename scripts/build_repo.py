@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -174,8 +175,13 @@ def load_apps() -> list[dict]:
     seen = set()
     result = []
     for app in apps:
-        if not isinstance(app, dict) or not app.get("github"):
-            raise FatalError(f"В apps.yml у приложения нет поля github: {app}")
+        if not isinstance(app, dict) or not (app.get("github") or app.get("gitlab")):
+            raise FatalError(f"В apps.yml у приложения нет поля github (или gitlab): {app}")
+        if app.get("gitlab"):
+            # GitLab: ссылка вида group/project (можно и полный адрес gitlab.com/...)
+            app["gitlab"] = re.sub(r"^https?://gitlab\.com/", "", str(app["gitlab"])).strip("/")
+            app["github"] = app["gitlab"]  # единое поле «где источник» для остального кода
+            app.setdefault("website", f"https://gitlab.com/{app['gitlab']}")
         app.setdefault("id", app["github"].split("/")[-1].lower())
         if app["id"] in seen:
             raise FatalError(f"В apps.yml повторяется id: {app['id']}")
@@ -188,6 +194,93 @@ def load_apps() -> list[dict]:
 
 
 # ───────────────────────── GitHub ─────────────────────────
+
+def plain_session() -> requests.Session:
+    """Сессия БЕЗ токена GitHub — для сайтов, кроме GitHub (токен туда отправлять нельзя)."""
+    s = requests.Session()
+    s.headers["User-Agent"] = "fdroid-repo-builder"
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+    s.mount("https://", HTTPAdapter(max_retries=Retry(total=4, backoff_factor=2,
+            status_forcelist=(429, 500, 502, 503, 504), allowed_methods=("GET", "HEAD"))))
+    return s
+
+
+_PLAIN: list = []
+
+
+def other_session() -> requests.Session:
+    if not _PLAIN:
+        _PLAIN.append(plain_session())
+    return _PLAIN[0]
+
+
+def fetch_gitlab_releases(path: str) -> list[dict] | None:
+    """Релизы GitLab в том же виде, что и у GitHub. None — проект не найден."""
+    s = other_session()
+    pid = quote(path, safe="")
+    base = f"https://gitlab.com/api/v4/projects/{pid}"
+    try:
+        r = s.get(f"{base}/releases", params={"per_page": 30}, timeout=30)
+        if r.status_code in (401, 403, 404):
+            return None
+        if r.status_code != 200:
+            raise FatalError(f"{path}: GitLab API вернул {r.status_code}: {r.text[:200]}")
+        raw = r.json()
+        packages: list[dict] | None = None
+    except requests.RequestException as e:
+        raise FatalError(f"{path}: ошибка сети при запросе релизов GitLab: {e}")
+
+    def size_of(url: str) -> int:
+        try:
+            h = s.head(url, allow_redirects=True, timeout=30)
+            return int(h.headers.get("Content-Length") or 0)
+        except (requests.RequestException, ValueError):
+            return 0
+
+    def apk_assets(items: list[tuple[int, str, str]]) -> list[dict]:
+        out = []
+        for aid, name, url in items:
+            base_name = os.path.basename(url.split("?")[0])
+            if not name.lower().endswith(".apk"):
+                name = base_name if base_name.lower().endswith(".apk") else name
+            if not name.lower().endswith(".apk"):
+                continue
+            out.append({"id": aid, "name": name, "size": size_of(url), "updated_at": "",
+                        "browser_download_url": url})
+        return out
+
+    releases = []
+    for rel in raw:
+        links = (rel.get("assets") or {}).get("links") or []
+        assets = apk_assets([(int(l["id"]), str(l.get("name") or ""),
+                              str(l.get("direct_asset_url") or l.get("url") or "")) for l in links])
+        if not assets:
+            # запасной вариант: файлы из Package Registry с версией = тегу
+            if packages is None:
+                try:
+                    pr = s.get(f"{base}/packages", params={"package_type": "generic", "per_page": 100}, timeout=30)
+                    packages = pr.json() if pr.status_code == 200 else []
+                except (requests.RequestException, ValueError):
+                    packages = []
+            tag = str(rel.get("tag_name", ""))
+            found = []
+            for pk in packages:
+                if str(pk.get("version", "")).lstrip("v") != tag.lstrip("v"):
+                    continue
+                try:
+                    fr = s.get(f"{base}/packages/{pk['id']}/package_files", params={"per_page": 100}, timeout=30)
+                    for f in fr.json() if fr.status_code == 200 else []:
+                        url = (f"{base}/packages/generic/{quote(pk['name'], safe='')}/"
+                               f"{quote(str(pk['version']), safe='')}/{quote(f['file_name'], safe='')}")
+                        found.append((int(f["id"]), f["file_name"], url))
+                except (requests.RequestException, ValueError, KeyError):
+                    pass
+            assets = apk_assets(found)
+        releases.append({"tag_name": rel.get("tag_name", ""), "body": rel.get("description") or "",
+                         "prerelease": bool(rel.get("upcoming_release")), "draft": False, "assets": assets})
+    return releases
+
 
 def github_session() -> requests.Session:
     s = requests.Session()
@@ -252,7 +345,10 @@ def plan_app(session: requests.Session, app: dict, settings: dict) -> list[dict]
         max_mb = min(max_mb, GIT_FILE_LIMIT_MB)
     max_bytes = max_mb * 1048576
 
-    releases = fetch_releases(session, app["github"])
+    if app.get("gitlab"):
+        releases = fetch_gitlab_releases(app["gitlab"])
+    else:
+        releases = fetch_releases(session, app["github"])
     if releases is None:
         warn(f"[{app['id']}] репозиторий {app['github']} не найден, приложение пропущено")
         return []
@@ -349,11 +445,14 @@ def apply_budget(plan: dict[str, list[dict]], settings: dict) -> None:
 def download(session: requests.Session, asset: dict) -> Path:
     CACHE_DIR.mkdir(exist_ok=True)
     dest = CACHE_DIR / f"{asset['id']}-{asset['name']}"
-    if dest.exists() and dest.stat().st_size == asset["size"]:
+    if not re.match(r"https://([^/]+\.)?(github\.com|githubusercontent\.com)/", asset["browser_download_url"]):
+        session = other_session()  # токен GitHub нельзя отправлять на другие сайты
+    if dest.exists() and dest.stat().st_size > 0 and (not asset["size"] or dest.stat().st_size == asset["size"]):
         log(f"    из кэша: {asset['name']}")
         return dest
 
-    log(f"    скачиваю: {asset['name']} ({asset['size'] / 1048576:.1f} МБ)")
+    log(f"    скачиваю: {asset['name']} ({asset['size'] / 1048576:.1f} МБ)" if asset["size"]
+        else f"    скачиваю: {asset['name']}")
     tmp = dest.with_name(dest.name + ".part")
     err = ""
     for attempt, delay in enumerate((0, 10, 30, 90)):
@@ -371,7 +470,7 @@ def download(session: requests.Session, asset: dict) -> Path:
             err = str(e)[:200]
             tmp.unlink(missing_ok=True)
             continue
-        if tmp.stat().st_size != asset["size"]:
+        if asset["size"] and tmp.stat().st_size != asset["size"] or tmp.stat().st_size == 0:
             err = f"размер {tmp.stat().st_size} вместо {asset['size']}"
             tmp.unlink(missing_ok=True)
             continue
@@ -530,6 +629,72 @@ def download_small(session: requests.Session, url: str, dest: Path) -> bool:
 
 
 # ───────────────────────── APK и метаданные ─────────────────────────
+
+def apk_is_signed(path: Path) -> bool:
+    """Есть ли у APK подпись: v1 (META-INF/*.RSA|DSA|EC) или блок подписи v2/v3."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            if any(re.fullmatch(r"META-INF/[^/]+\.(RSA|DSA|EC)", n, re.I) for n in z.namelist()):
+                return True
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 65558))
+            tail = f.read()
+            i = tail.rfind(b"PK\x05\x06")
+            if i < 0:
+                return True  # не разобрались — пусть решает fdroid
+            cd_offset = int.from_bytes(tail[i + 16:i + 20], "little")
+            if cd_offset < 16:
+                return False
+            f.seek(cd_offset - 16)
+            return f.read(16) == b"APK Sig Block 42"
+    except (OSError, zipfile.BadZipFile):
+        return True
+
+
+def find_build_tool(name: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    for env in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        root = os.environ.get(env)
+        if root:
+            cands = sorted(Path(root).glob(f"build-tools/*/{name}"),
+                           key=lambda p: [int(x) if x.isdigit() else 0 for x in re.split(r"[.-]", p.parent.name)])
+            if cands:
+                return str(cands[-1])
+    raise FatalError(f"Не найден {name} (Android build-tools)")
+
+
+def sign_unsigned_apk(src: Path) -> Path:
+    """Подписывает неподписанный APK ключом репозитория (тем же ключом при каждой сборке,
+    чтобы обновления ставились поверх). Результат кладётся рядом в кэш."""
+    out = src.with_name(src.stem + ".signed.apk")
+    if out.exists():
+        return out
+    aligned = src.with_name(src.stem + ".aligned.apk")
+    alias = os.environ.get("KEY_ALIAS", "").strip()
+    env = {**os.environ, "SAR_KS_PASS": os.environ.get("KEYSTORE_PASS", ""),
+           "SAR_KEY_PASS": os.environ.get("KEY_PASS") or os.environ.get("KEYSTORE_PASS", "")}
+    try:
+        r = subprocess.run([find_build_tool("zipalign"), "-p", "-f", "4", str(src), str(aligned)],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise FatalError(f"{src.name}: zipalign не удался: {r.stderr.strip()[-300:]}")
+        r = subprocess.run([find_build_tool("apksigner"), "sign", "--ks", str(KEYSTORE), "--ks-type", "PKCS12",
+                            "--ks-key-alias", alias, "--ks-pass", "env:SAR_KS_PASS",
+                            "--key-pass", "env:SAR_KEY_PASS", "--out", str(out), str(aligned)],
+                           capture_output=True, text=True, env=env)
+        if r.returncode != 0:
+            out.unlink(missing_ok=True)
+            raise FatalError(f"{src.name}: подписать не удалось: {r.stderr.strip()[-300:]}")
+    finally:
+        aligned.unlink(missing_ok=True)
+        src.with_name(src.stem + ".signed.apk.idsig").unlink(missing_ok=True)
+    out.with_name(out.name + ".idsig").unlink(missing_ok=True)
+    return out
+
 
 def apk_info(path: Path) -> tuple[str, int, str]:
     """(packageName, versionCode, versionName) из APK."""
@@ -1345,7 +1510,7 @@ def build_site(settings: dict, repo_url: str, icon_src: Path, fingerprint: str,
         summary = f'<div class="s">{e(a.get("summary", ""))}</div>' if a.get("summary") else ""
         rows.append(
             f'<li>{img}<div><b>{e(a["name"])}</b> <span class="v">{e(a["version"])}</span>{summary}'
-            f'<a class="gh" href="https://github.com/{e(a["github"])}">github.com/{e(a["github"])}</a></div></li>')
+            f'<a class="gh" href="{e(a["url"])}">{e(re.sub("^https?://", "", a["url"]))}</a></div></li>')
     rows_html = "\n".join(rows)
 
     full_card = ""
@@ -1742,13 +1907,26 @@ def run(args: argparse.Namespace) -> int:
             continue
         seen_appids.add(appid_seen)
 
+        sign_ok = app.get("sign_unsigned", settings.get("sign_unsigned", True)) is not False
+        for dst_name in list(staged):
+            if apk_is_signed(staged[dst_name]):
+                continue
+            if not sign_ok:
+                warn(f"[{app['id']}] {dst_name}: APK не подписан, F-Droid его не примет (sign_unsigned: false)")
+                continue
+            try:
+                staged[dst_name] = sign_unsigned_apk(staged[dst_name])
+                used_cache.add(staged[dst_name])
+                log(f"    {dst_name}: APK был не подписан — подписан ключом репозитория")
+            except FatalError as e:
+                warn(f"[{app['id']}] {e}")
         for dst_name, src in staged.items():
             os.link(src, FDROID_DIR / "repo" / dst_name)  # жёсткая ссылка: без копии на диске
             all_apks.append((appid_seen, int(dst_name[len(appid_seen) + 1:].split("_", 1)[0]), dst_name))
         auto = None
         if settings.get("auto_metadata") and app.get("auto_metadata", True):
             try:
-                auto = collect_auto(app, fetch_repo_meta(session, app["github"]), settings, session)
+                auto = None if app.get("gitlab") else collect_auto(app, fetch_repo_meta(session, app["github"]), settings, session)
             except Exception as e:  # метаданные не должны ломать сборку
                 warn(f"[{app['id']}] не удалось получить метаданные из репозитория: {e}")
         try:
@@ -1767,6 +1945,8 @@ def run(args: argparse.Namespace) -> int:
             "name": display_name(app, title.get("ru") or title.get("en-US") or appid_seen),
             "version": latest_version,
             "github": app["github"],
+            "url": (f"https://gitlab.com/{app['gitlab']}" if app.get("gitlab")
+                    else f"https://github.com/{app['github']}"),
         })
 
     if not apps_info:
@@ -1848,6 +2028,13 @@ def run(args: argparse.Namespace) -> int:
             if f.is_file() and f not in used_cache:
                 f.unlink()
 
+    got = {a.get("id") for a in apps_info}
+    missing = [a["id"] for a in apps if a["id"] not in got]
+    if missing:
+        warn(f"НЕ попали в репозиторий ({len(missing)} из {len(apps)}): {', '.join(missing)} — "
+             "причина в строках выше с их [id]")
+    else:
+        log(f"    все {len(apps)} приложений в репозитории")
     log(f"== Готово: {len(apps_info)} прил., отпечаток {fingerprint} ==")
     set_output("changed", "true")
     return 0
