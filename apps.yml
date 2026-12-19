@@ -588,6 +588,14 @@ apps:
       en-US: Loyalty cards, tickets and passes in one place
     categories: [Money]
 
+  - id: cards
+    github: RedstoHack/cardapp
+    name: Cards
+    summary:
+      ru: Приложение для хранения карт
+      en-US: Card App
+    categories: [Money]
+
   - id: obsidian
     github: obsidianmd/obsidian-releases
     name: Obsidian
