@@ -611,7 +611,7 @@ apps:
       en-US: Card App
     categories: [Money]
 
-    - id: fakegps
+  - id: fakegps
     github: RedstoHack/FakeGPS
     name: FakeGPS
     summary:
