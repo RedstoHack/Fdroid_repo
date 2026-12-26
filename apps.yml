@@ -611,6 +611,14 @@ apps:
       en-US: Card App
     categories: [Money]
 
+    - id: fakegps
+    github: RedstoHack/FakeGPS
+    name: FakeGPS
+    summary:
+      ru: Подмена GPS местоположения
+      en-US: GPS location spoofing
+    categories: [System]
+
   - id: obsidian
     github: obsidianmd/obsidian-releases
     name: Obsidian
@@ -618,40 +626,3 @@ apps:
       ru: Заметки в Markdown с базой знаний
       en-US: Markdown notes and knowledge base
     categories: [Writing]
-
-  # ═══════════════════ Репозитории RedstoHack ═══════════════════
-  # Сейчас у этих приложений нет опубликованных релизов с APK на GitHub,
-  # поэтому они не появятся, пока автор не выложит релиз с APK.
-
-  - id: tvlauncher
-    github: RedstoHack/TVLauncher
-    name: TV Launcher
-    summary:
-      ru: Лаунчер для Android TV
-      en-US: Launcher for Android TV
-    description:
-      ru: Репозитории от https://github.com/RedstoHack
-      en-US: Repositories from https://github.com/RedstoHack
-    website: https://github.com/RedstoHack
-    categories: [Launcher]
-
-  - id: voicechanger
-    github: RedstoHack/VoiceChangerAndroid
-    name: Voice Changer
-    summary:
-      ru: Офлайн-изменение голоса
-      en-US: Offline voice changer
-    description:
-      ru: Репозитории от https://github.com/RedstoHack
-      en-US: Repositories from https://github.com/RedstoHack
-    website: https://github.com/RedstoHack
-    categories: [Multimedia]
-
-  - id: tvrecorder
-    github: RedstoHack/TVRecorder
-    name: TV Recorder
-    description:
-      ru: Репозитории от https://github.com/RedstoHack
-      en-US: Repositories from https://github.com/RedstoHack
-    website: https://github.com/RedstoHack
-    categories: [Multimedia]
